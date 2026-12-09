@@ -69,6 +69,18 @@ FAILED test_parse.py::test_empty - IndexError ...
 
 `|` stops at the first failure, so in `(fix | test? | review?)*` a test failure skips the review. The fixer's next round then receives its own last output plus the test failures.
 
+### Parallel editing agents
+
+When a parallel group has two or more branches with an editing agent (`!`), each of those branches runs in its own `git worktree` on a new branch, `pipette/<run>/<name>`, started from HEAD. When a branch finishes, pipette commits whatever it left uncommitted (skipping hooks), removes the worktree, keeps the branch, and appends a note naming the branch to that branch's output. Your checkout is never touched, and a later step can compare the branches (`examples/compete.pipe`):
+
+```
+(claude! "Implement this: {task}" & codex! "Implement this: {task}")
+| `for b in $(git branch --list "pipette/{run}/*" --format="%(refname:short)"); do echo "=== $b"; git diff HEAD...$b; done`
+| claude "These diffs are competing implementations of: {task}. Pick the better branch and say why."
+```
+
+A single editing agent works in place, as usual. Uncommitted changes in your checkout are not copied into the worktrees, and pipette prints a reminder when there are some. Python steps run inside pipette's own process, so they stay in the original directory.
+
 ## Saving one-liners
 
 ```sh
@@ -190,7 +202,6 @@ These are the choices that shape the language, and why:
 
 - `claude` steps run full Claude Code, so each call carries its agent context. That cost about $0.005 per call on Haiku and about $0.10 for a first Sonnet call in testing, mostly prompt-cache writes. Prefer `claude:haiku` or a local model for cheap text steps. In testing, `--tools ""` and `--system-prompt` made calls much larger, not smaller.
 - Codex doesn't report dollars, so only `--max-calls` limits it. HTTP agents count dollars only when their config sets `price`.
-- Two write agents (`!`) in parallel share one checkout and can collide. Running each in its own `git worktree` is the natural next feature.
 - Agents forget everything between loop rounds; only the text carries over. Resuming the same Claude/Codex session across iterations (`--resume <session>`) would let a fixer remember what it tried.
 - The final step's output is printed when it finishes; it does not stream.
 - The `codex` adapter follows the documented `codex exec` flags but has not been run against a real Codex install yet.

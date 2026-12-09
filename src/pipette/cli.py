@@ -21,6 +21,8 @@ from .agents import AgentError, Spec, UnknownAgent
 from .engine import Engine, Interrupted, Progress, StepError, Stopped
 from .lang import Agent, PipeSyntaxError
 from .store import Budget, Ledger, LimitExceeded, Run
+from .worktree import GitError, Worktrees, needs_worktrees
+from . import worktree
 
 HELP = """\
 pipette: compose AI agents, models and shell commands in one line. Text in, text out.
@@ -126,6 +128,7 @@ class Prepared:
     specs: dict
     problems: list
     counted: set  # ids of agent steps that cost budget when run for real (even under --mock)
+    worktrees: bool = False  # two or more editing agents run in parallel
 
 
 def make_resolver(cwd: Path, cfg: store.Config):
@@ -159,7 +162,10 @@ def prepare(src: str, cwd: Path, cfg: store.Config, mock: bool, resolver=None) -
         why = agents.check_available(spec)
         if why:
             problems.append(why)
-    return Prepared(shown, canon, ast, specs, list(dict.fromkeys(problems)), counted)
+    wt = needs_worktrees(ast)
+    if wt and worktree.head(cwd) is None:
+        problems.append("parallel editing agents (!) each get a git worktree: run this in a git repo with a commit")
+    return Prepared(shown, canon, ast, specs, list(dict.fromkeys(problems)), counted, wt)
 
 
 def max_calls(n: lang.Node, counted: set, max_iter: int) -> float:
@@ -254,10 +260,15 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
     env = dict(os.environ, PIPETTE_RUN=run.id, PIPETTE_DEPTH=str(depth + 1),
                PIPETTE_LEDGERS=os.pathsep.join([str(run.ledger_path)] + parents))
     show = (sys.stderr.isatty() or args.verbose) and not args.quiet
+    try:
+        trees = Worktrees(Path(meta["cwd"]), meta["git_base"], run.dir / "worktrees", run.id) if meta.get("git_base") else None
+    except GitError as e:
+        err(str(e))
+        return 4
     engine = Engine(
         p.ast, task=task, run=run, budget=budget, specs=p.specs, log_path=Path(meta["log_path"]),
         max_iter=lim["max_iter"], parallel=lim["parallel"],
-        retries=lim["retries"], retry_delay=float(os.environ.get("PIPETTE_RETRY_DELAY", "10")),
+        retries=lim["retries"], retry_delay=float(os.environ.get("PIPETTE_RETRY_DELAY", "10")), worktrees=trees,
         deadline=time.time() + lim["timeout"] if lim["timeout"] else None,
         progress=Progress(show), env=env, cache=cache, logged=logged,
     )
@@ -279,7 +290,7 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
         error, code, status = "interrupted", 130, "interrupted"
     except LimitExceeded as e:
         error, code, status = str(e), 3, "limit"
-    except (AgentError, StepError) as e:
+    except (AgentError, StepError, GitError) as e:
         error, code, status = str(e), 4, "error"
     finally:
         for s, h in old.items():
@@ -395,8 +406,12 @@ def cmd_run(argv: list) -> int:
 
     task = read_input(args.input)
     log_path = str(Path(args.log).expanduser().resolve()) if args.log else None
+    git_base = worktree.head(cwd) if p.worktrees else None
+    if git_base and worktree.dirty(cwd) and not args.quiet:
+        err("note: uncommitted changes are not in the agents' worktrees; they start from HEAD")
     run = Run.create({
         "expr": p.canon, "source": src, "task": task, "cwd": str(cwd), "mock": args.mock, "log_path": log_path,
+        "git_base": git_base,
         "limits": {k: lim[k] for k in RUN_LIMITS},
     })
     Ledger.create(run.ledger_path, lim["max_calls"], lim["max_cost"])

@@ -14,6 +14,7 @@ sees the same inputs and keys line up.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ from . import agents
 from .agents import AgentError
 from .lang import Agent, Check, Cond, Lit, Loop, Node, Par, Pipe, Regex, Seq, Shell, short, unparse
 from .store import Budget, LimitExceeded, Run
+from .worktree import GitError, Worktrees, isolated_branches, slug
 
 
 class Interrupted(Exception):
@@ -67,9 +69,10 @@ class Result:
 @dataclass(frozen=True)
 class Frame:
     iters: tuple = ()
+    cwd: Optional[str] = None  # set inside a worktree; None means the run's own directory
 
     def push(self, i: int) -> "Frame":
-        return Frame(self.iters + (i,))
+        return Frame(self.iters + (i,), self.cwd)
 
     @property
     def i(self) -> int:
@@ -140,13 +143,14 @@ class Progress:
 class Engine:
     def __init__(self, ast: Node, *, task: str, run: Run, budget: Budget, specs: dict, log_path: Path,
                  max_iter: int = 10, parallel: int = 4, deadline: Optional[float] = None,
-                 retries: int = 2, retry_delay: float = 10.0,
+                 retries: int = 2, retry_delay: float = 10.0, worktrees: Optional[Worktrees] = None,
                  progress: Optional[Progress] = None, env: Optional[dict] = None,
                  cache: Optional[dict] = None, logged: Optional[set] = None):
         self.ast, self.task, self.run, self.budget, self.specs = ast, task, run, budget, specs
         self.log_path = Path(log_path)
         self.max_iter, self.deadline = max_iter, deadline
         self.retries, self.retry_delay = retries, retry_delay
+        self.worktrees = worktrees
         self.progress = progress or Progress(False)
         self.env = env if env is not None else dict(os.environ)
         self.cache = cache or {}
@@ -189,11 +193,11 @@ class Engine:
             t.daemon = True
             t.start()
 
-    def run_proc(self, argv: list, stdin: str, env: Optional[dict] = None) -> tuple:
+    def run_proc(self, argv: list, stdin: str, env: Optional[dict] = None, cwd: Optional[str] = None) -> tuple:
         self.checkpoint()
         p = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", errors="replace", env=env or self.env, start_new_session=True,
+            encoding="utf-8", errors="replace", env=env or self.env, start_new_session=True, cwd=cwd,
         )
         with self.plock:
             self.procs.add(p)
@@ -264,10 +268,22 @@ class Engine:
     def par(self, n: Par, inp: str, fr: Frame) -> Result:
         results: list = [None] * len(n.items)
         errors: list = []
+        labels = branch_labels(n.items)
+        isolate = set(isolated_branches(n.items)) if fr.cwd is None else set()  # no worktrees inside worktrees
+        if isolate and self.worktrees is None:
+            raise StepError("parallel editing agents need a git repo: each one gets its own worktree")
 
         def work(k: int, child: Node):
             try:
-                results[k] = self.exec(child, inp, fr)
+                if k not in isolate:
+                    results[k] = self.exec(child, inp, fr)
+                    return
+                name = f"{n.id}-{k}-{slug(labels[k])}" + (f"-i{fr.tag.replace('.', '-')}" if fr.tag else "")
+                path, branch, workdir = self.worktrees.open(name)
+                self.progress.line(fr, f"⎇ {labels[k]} works on branch {branch}")
+                r = self.exec(child, inp, Frame(fr.iters, str(workdir)))
+                note = self.worktrees.close(path, branch, f"pipette: {labels[k]}")
+                results[k] = Result(attach(r.text, [note]), r.ok)
             except BaseException as e:  # noqa: BLE001 - re-raised on the main thread below
                 errors.append(e)
 
@@ -288,7 +304,7 @@ class Engine:
             blocks = [r.fb for r in results if not r.ok]
             return Result(attach(inp, blocks), ok, base=inp, fb="\n\n".join(blocks))
         parts = []
-        for label, r in zip(branch_labels(n.items), results):
+        for label, r in zip(labels, results):
             body = ("PASS" if r.ok else "FAIL\n" + r.fb) if r.base == inp else r.text.strip()
             parts.append(f"=== {label} ===\n{body}")
         return Result("\n\n".join(parts), ok)
@@ -331,7 +347,7 @@ class Engine:
         t0 = time.time()
         try:
             res, cost = go()
-        except (LimitExceeded, Interrupted, AgentError, StepError):
+        except (LimitExceeded, Interrupted, AgentError, StepError, GitError):
             self.progress.line(fr, f"✗ {label}{Progress.where(fr)}  failed")
             raise
         except Exception as e:
@@ -392,7 +408,7 @@ class Engine:
                 self.budget.reserve()
             try:
                 with self.sem:
-                    return agents.call(spec, prompt, write=n.write, run=self.run_proc,
+                    return agents.call(spec, prompt, write=n.write, run=functools.partial(self.run_proc, cwd=fr.cwd),
                                        remaining_cost=self.budget.remaining_cost(), timeout=self.time_left())
             except AgentError as e:
                 if not e.transient or attempt >= self.retries:
@@ -422,7 +438,7 @@ class Engine:
         env = dict(self.env, PIPETTE_I=str(fr.i), PIPETTE_ITER=fr.tag)
 
         def go():
-            rc, out, err = self.run_proc(["/bin/sh", "-c", cmd], inp, env=env)
+            rc, out, err = self.run_proc(["/bin/sh", "-c", cmd], inp, env=env, cwd=fr.cwd)
             if check:
                 return self.gate(inp, rc == 0, f"{short(cmd, 40)} (exit {rc})", clip_tail(out + err, 4000)), 0.0
             if rc == 0:

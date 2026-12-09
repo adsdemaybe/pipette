@@ -209,7 +209,7 @@ def test_dry_run_counts_real_calls_under_mock(capsys):
     assert code == 0 and "at most 6" in out
 
 
-def test_examples_parse(capsys):
+def test_examples_parse(capsys, repo):  # compete.pipe needs a git repo
     root = Path(__file__).resolve().parents[1] / "examples"
     for f in root.glob("*.pipe"):
         assert run(capsys, "-n", "--mock", "-f", str(f))[0] == 0, f
@@ -324,3 +324,53 @@ def test_background_resume(capsys):
     assert code == 0
     assert run(capsys, "wait", out.strip())[0] == 3
     assert json.loads(Run.find().ledger_path.read_text())["calls"] == 3
+
+
+# --------------------------------------------------------------------------- worktrees for parallel editors
+
+import subprocess
+
+
+@pytest.fixture
+def repo(monkeypatch):
+    for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                 "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}.items():
+        monkeypatch.setenv(k, v)
+    g = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+    g("init", "-q", "-b", "main")
+    Path("README").write_text("hi\n")
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text(
+        '[agents.writer]\ncmd = ["sh", "-c", "echo \\"$(cat)\\" > \\"$(basename $PWD).txt\\"; echo wrote in $PWD"]\n'
+    )
+    g("add", "-A")
+    g("commit", "-qm", "init")
+    return g
+
+
+def test_parallel_editors_get_their_own_worktrees(capsys, repo):
+    code, out, _ = run(capsys, '(writer! "plan A" & writer! "plan B") | `cat`')
+    assert code == 0, out
+    branches = repo("branch", "--list", "pipette/*").split()
+    assert len(branches) == 2
+    assert out.count("[work is on git branch pipette/") == 2 and "1 file changed" in out
+    for b in branches:  # each branch has its own commit with its own file
+        assert len(repo("diff", "--name-only", "main", b).split()) == 1
+    assert repo("status", "--porcelain").strip() == ""  # the main checkout is untouched
+    assert len(repo("worktree", "list").splitlines()) == 1  # worktrees removed, branches kept
+
+
+def test_single_editor_works_in_place(capsys, repo):
+    code, out, _ = run(capsys, 'writer! "only one" & mock "reader"')
+    assert code == 0 and "work is on git branch" not in out
+    assert repo("branch", "--list", "pipette/*").strip() == ""
+    assert "?? " in repo("status", "--porcelain")  # it wrote here
+
+
+def test_parallel_editors_need_git(capsys):
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text('[agents.writer]\ncmd = "cat"\n')
+    code, data = run_json(capsys, '(writer! & writer!)', "x")
+    assert code == 2 and "git" in data["error"]
+    code, out, _ = run(capsys, "-n", '(writer! "a" & writer! "b")')
+    assert "own git worktree" in out
