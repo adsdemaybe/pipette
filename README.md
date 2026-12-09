@@ -1,0 +1,190 @@
+# pipette
+
+A tiny pipe language for composing AI agents from the terminal. Think `jq` for agent loops.
+
+```sh
+# ask three models, have a fourth merge the answers
+pipette 'claude & codex & ollama:qwen3 | claude "Merge these into one best answer to: {task}"' "why is the sky blue?"
+
+# two reviewers in parallel on a diff, then one merged review
+git diff | pipette '(claude:opus & codex) "Review this diff." | claude "Merge these reviews; drop duplicates."'
+
+# fix until the tests pass and a reviewer approves, at most 5 rounds
+pipette '(codex! "Make the tests pass: {task}" | `pytest -q`? | claude "Review the change. Approve only if correct."?)*5' "fix #42"
+```
+
+Everything is text in, text out. Input comes from the `INPUT` argument or a pipe, the result goes to stdout, and progress goes to stderr. So pipette works inside ordinary shell pipelines, and shell commands work inside pipette.
+
+## Install
+
+```sh
+uv tool install --editable .      # puts `pipette` on your PATH
+pipette help                      # the whole language on one screen
+```
+
+Requires Python 3.11+ and no other packages. To use agents, install the CLIs you want: [Claude Code](https://code.claude.com) (`claude`), Codex (`codex`), [Ollama](https://ollama.com), or anything else you can call from a shell.
+
+## The language
+
+| You write | It means |
+|---|---|
+| `claude "prompt"` | an agent step. Others: `claude:opus`, `codex`, `codex:MODEL`, `ollama:MODEL`, `openai:MODEL`, `mock` |
+| `codex! "fix it"` | `!` lets the agent edit files (claude: `acceptEdits`, codex: `--full-auto`) |
+| `` `pytest -q` `` | shell command: input on stdin, stdout is the output, exit 0 means pass |
+| `py:tools.py:fn` | Python function: `str -> str`, or `-> bool` to act as a check |
+| `"text {}"` | literal text |
+| `/regex/i` | check: passes if the input matches |
+| `a \| b` | b gets a's output; stops at the first failed step |
+| `a & b` | same input to both, run in parallel; outputs merged under `=== name ===` headers |
+| `(a & b) "prompt"` | every agent in the group gets the prompt |
+| `step?` | check: passes its input through unchanged and only decides pass/fail |
+| `c ? a : b` | run `a` if check `c` passes, else `b` (`: b` optional) |
+| `(a \| b)*` / `*5` | repeat until it passes (default max 10) |
+| `(a \| b)**` / `**20` | repeat regardless of status, until N, the budget, `--timeout` or `pipette stop` |
+| `NAME` | a saved pipe; `NAME "prompt"` gives the prompt to its agents |
+
+Prompts and text can use these templates: `{}` (the input), `{task}` (the pipeline's original input), `{i}` (the loop iteration), `{log}` (the loop history) and `{run}` (the run id). Shell commands get only `{i}` and `{run}`, so input text is never pasted into a shell command. They also see `$PIPETTE_I` and `$PIPETTE_RUN`.
+
+An agent with a prompt gets `prompt` followed by the input in `<input>` tags. If the prompt contains `{}`, the input goes there instead. An agent with no prompt is given the input as its prompt.
+
+Precedence, loosest first: `|`, then `&`, then `? :`, then the postfixes `? * ** !`. So `a | b & c | d` is `a | (b & c) | d`. A branch's then-part extends to the `:`, and its else-part is a single step. Use parentheses for anything longer. In a shell, wrap the expression in single quotes and use double quotes inside it.
+
+### Checks, verdicts and feedback
+
+Fix loops depend on this rule. A **check** decides pass or fail but does not change the text:
+
+- `` `pytest -q`? `` passes on exit 0.
+- `/LGTM/` passes on a match.
+- `claude "Is this correct?"?` is a judge. pipette asks it to end with `VERDICT: PASS` or `VERDICT: FAIL`, and a missing verdict counts as FAIL.
+
+When a check fails, pipette appends the reason to the text:
+
+```
+<the text that was checked>
+
+<feedback from="pytest -q (exit 1)">
+FAILED test_parse.py::test_empty - IndexError ...
+</feedback>
+```
+
+`|` stops at the first failure, so in `(fix | test? | review?)*` a test failure skips the review. The fixer's next round then receives its own last output plus the test failures.
+
+## Saving one-liners
+
+```sh
+pipette save trio 'claude & codex & ollama:qwen3' -d "three opinions"
+pipette 'trio "Critique this plan." | claude "Merge the critiques."' "$(cat plan.md)"
+pipette -f examples/fixloop.pipe "the date parser drops timezones"
+```
+
+Saved pipes live in `~/.config/pipette/pipes/` (or `./.pipette/pipes/` with `--here`). Each is plain pipette text and can use other saved pipes. `pipette ls` lists agents and saved pipes.
+
+## Agents and config
+
+The built-in agents need no setup. `~/.config/pipette/config.toml` (or `./.pipette/config.toml`) adds your own agents and default limits:
+
+```toml
+[limits]
+max_calls = 100
+max_cost = 5.0          # dollars; only agents that report cost count (claude does)
+max_iter = 10
+timeout = "2h"
+
+[agents.fixer]          # a named variant of a built-in agent
+use = "claude:sonnet"
+write = true
+system = "Make the smallest change that fixes the problem."
+
+[agents.qwen]           # any OpenAI-compatible endpoint: llama.cpp, vLLM, LM Studio...
+url = "http://localhost:8080/v1"
+model = "qwen3-coder"
+
+[agents.gemini]         # any CLI: the prompt goes on stdin, or wherever {prompt} appears
+cmd = ["gemini", "-p", "{prompt}"]
+write_args = ["--yolo"] # added when the step has !
+```
+
+`--mock` swaps every model for a free stand-in, which is handy for checking that a loop's shape is right.
+
+## Runs, budgets, resume
+
+Every run gets a directory in `~/.local/state/pipette/runs/<id>/` holding the canonical pipeline, the input, a journal of every finished step, a ledger of calls and dollars, and the loop log.
+
+- **Resume.** `pipette resume [RUN]` re-runs the pipeline from the top. Steps already in the journal return their recorded output instantly, so the run fast-forwards to where it stopped and continues. A step that was running when the run stopped is run again, and side effects that already finished are not repeated. After a limit stops a run, `pipette resume --max-calls 200` continues it with a bigger budget.
+- **Stop.** `pipette stop` asks the latest running run to stop before its next step. `--now` also interrupts the current step. Ctrl-C does the same thing. Either way the run can be resumed.
+- **Log.** Each loop iteration's outcome is appended to the run's `log.md`, and `{log}` gives the latest entries to a prompt. `--log RESEARCH.md` points this at a file you choose, so you can keep it across runs, in the repo, where agents can read it too. `pipette log` prints it, and `pipette log --steps` lists every step.
+- **Limits.** `--max-calls` (default 50) caps agent calls, `--max-cost` caps dollars, `--timeout` caps wall-clock time, and `--max-iter` caps `*` loops. `pipette -n` shows the worst-case number of calls before you spend anything.
+- **Nesting.** Agents may call pipette themselves. A nested pipette charges the calls and dollars it spends to every pipette above it, so an agent cannot get around the top-level budget. Nesting stops at depth 3 (`PIPETTE_MAX_DEPTH`).
+
+Exit codes: `0` passed · `1` a check failed (or a `*` loop ran out of rounds) · `2` bad pipeline or unknown agent · `3` a limit was reached · `4` a step crashed · `130` interrupted or stopped.
+
+## For agents calling pipette
+
+Paste this into a `CLAUDE.md` or `AGENTS.md`:
+
+```md
+`pipette` runs model pipelines in one line; `pipette help` shows the whole syntax.
+- Second opinion: pipette --json 'codex "Review this plan. List concrete problems only."' "$(cat plan.md)"
+- Parallel opinions: pipette --json '(claude:opus & codex) "<question>" | claude "Merge these."'
+- Use -n first to check syntax and see the worst-case number of calls. Always pass --max-calls and --max-cost.
+- --json returns {ok, exit, output, error, run, calls, cost_usd, steps}. Exit codes: 0 pass, 1 check failed,
+  2 bad pipeline, 3 limit, 4 crash. Long runs: run in the background, then `pipette log` / `pipette resume`.
+```
+
+## The three motivating loops
+
+**Ensemble with cross-critique** (`examples/ensemble.pipe`):
+
+```
+(claude & codex & ollama:qwen3)
+| (claude & codex & ollama:qwen3) "Here are answers from three models to: {task}
+    Point out each answer's mistakes, then give your own best answer."
+| claude "Using these critiques, write the single best final answer to: {task}"
+```
+
+**Fix/review loop** (`examples/fixloop.pipe`):
+
+```
+(codex! "Make the failing tests pass. Task: {task}"
+ | `pytest -q`?
+ | claude "Review the uncommitted change (git diff). Approve only if it is correct and minimal."?
+)*5
+```
+
+**Long-running research loop** (`examples/research.pipe`). Run it with a log file and a budget, for example `pipette --log RESEARCH.md --max-cost 20 --timeout 8h -f examples/research.pipe "raise recall@10"`:
+
+```
+(
+  claude "You lead research on this repo. Goal: {task}
+          Propose ONE small, concrete experiment that is not in this log of earlier attempts:
+          {log}"
+  | claude:opus "Is this idea worth trying, genuinely new compared to the log, and small enough for one commit?"
+    ? ( `git switch -q main && git switch -qc idea/{run}-{i}`?
+      | codex! "Implement this idea on the current branch and commit it. Reply with the idea in one line, then what you changed."
+      | `pytest -q`? )
+    : "REJECTED: {}"
+)**
+```
+
+Each round, the proposer sees the log, which records every earlier idea: rejected ones with the judge's reasons, and implemented ones with their test results. Approved ideas get their own branch. The loop runs until the budget, the timeout or `pipette stop`, and `pipette resume` picks it back up.
+
+## Design notes
+
+These are the choices that shape the language, and why:
+
+- **One namespace of steps, four sigils.** Names are agents or saved pipes, backticks are shell, quotes are text, slashes are regexes. The whole grammar fits in `pipette help`, so a person or an agent can learn it in a minute.
+- **`|` stops at the first failure.** This is `&&`-like rather than Unix pipe semantics: with paid agents downstream, carrying on after a failed step wastes money. Use `c ? a : b` to handle a failure.
+- **Checks pass their input through, and failures carry feedback.** With that rule, a fixer, a test check and a judge compose into a loop without temp files or variables. The loop feeds each round's output, feedback included, into the next round.
+- **One `?` serves as both postfix and branch.** `x?` is a check when nothing that could start a step follows it, and `x ? a : b` is a branch when something does. One token of lookahead keeps both short.
+- **A parallel group can share one prompt.** `(a & b & c) "prompt"` avoids typing the prompt three times. Saved pipes take prompts the same way.
+- **Durability by journal replay, not snapshots.** A step's identity is its position in the canonical pipeline, its loop iteration and a hash of its input. Re-running with recorded outputs reproduces every input downstream, so resuming needs no saved interpreter state. The canonical text has saved pipes inlined, so editing a saved pipe does not break a resume.
+- **Budgets live in a chain of ledgers.** Nested pipettes find their ancestors' ledgers through `PIPETTE_LEDGERS` and charge each of them, which bounds the cost of agents calling pipette calling agents.
+
+### Known limits and next steps
+
+- `claude` steps run full Claude Code, so each call carries its agent context. That cost about $0.005 per call on Haiku and about $0.10 for a first Sonnet call in testing, mostly prompt-cache writes. Prefer `claude:haiku` or a local model for cheap text steps. In testing, `--tools ""` and `--system-prompt` made calls much larger, not smaller.
+- Codex and HTTP agents don't report dollars, so only `--max-calls` limits them. Per-token prices in the config would fix that.
+- Two write agents (`!`) in parallel share one checkout and can collide. Running each in its own `git worktree` is the natural next feature.
+- Agents forget everything between loop rounds; only the text carries over. Resuming the same Claude/Codex session across iterations (`--resume <session>`) would let a fixer remember what it tried.
+- The final step's output is printed when it finishes; it does not stream.
+- The `codex` adapter follows the documented `codex exec` flags but has not been run against a real Codex install yet.

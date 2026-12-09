@@ -1,0 +1,4 @@
+# Two independent reviews of a diff, merged into one list.
+# usage: git diff | pipette -f examples/review.pipe
+(claude:opus & codex) "Review this diff. List concrete bugs and risks, most severe first."
+| claude "Merge these reviews into one list. Drop duplicates and anything vague."

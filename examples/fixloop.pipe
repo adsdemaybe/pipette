@@ -1,0 +1,6 @@
+# Fix until the tests pass and a reviewer approves; at most 5 rounds.
+# usage: pipette -f examples/fixloop.pipe "what is broken"
+(codex! "Make the failing tests pass. Task: {task}"
+ | `pytest -q`?
+ | claude "Review the uncommitted change (git diff). Approve only if it is correct and minimal."?
+)*5

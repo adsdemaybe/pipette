@@ -1,0 +1,6 @@
+# Three models answer, each critiques all three answers, one writes the final answer.
+# usage: pipette -f examples/ensemble.pipe "your question"
+(claude & codex & ollama:qwen3)
+| (claude & codex & ollama:qwen3) "Here are answers from three models to: {task}
+    Point out each answer's mistakes, then give your own best answer."
+| claude "Using these critiques, write the single best final answer to: {task}"

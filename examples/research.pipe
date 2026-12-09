@@ -1,0 +1,13 @@
+# Propose an idea, judge it, implement approved ideas on a fresh branch; forever.
+# usage: pipette --log RESEARCH.md --max-cost 20 --timeout 8h -f examples/research.pipe "the goal"
+# stop:  pipette stop        resume: pipette resume        history: pipette log
+(
+  claude "You lead research on this repo. Goal: {task}
+          Propose ONE small, concrete experiment that is not in this log of earlier attempts:
+          {log}"
+  | claude:opus "Is this idea worth trying, genuinely new compared to the log, and small enough for one commit?"
+    ? ( `git switch -q main && git switch -qc idea/{run}-{i}`?
+      | codex! "Implement this idea on the current branch and commit it. Reply with the idea in one line, then what you changed."
+      | `pytest -q`? )
+    : "REJECTED: {}"
+)**
