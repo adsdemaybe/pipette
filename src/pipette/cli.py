@@ -7,8 +7,10 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import stat
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -20,13 +22,15 @@ from .agents import AgentError, Spec, UnknownAgent
 from .engine import Engine, Interrupted, Progress, StepError, Stopped
 from .lang import Agent, PipeSyntaxError
 from .store import Budget, Ledger, LimitExceeded, Run
+from .worktree import GitError, Worktrees, needs_worktrees
+from . import worktree
 
 HELP = """\
 pipette: compose AI agents, models and shell commands in one line. Text in, text out.
 
 usage: pipette [options] 'EXPR' [INPUT]     INPUT (or piped stdin) is the input; the result goes to stdout
        pipette [options] -f FILE.pipe [INPUT]
-       pipette save NAME 'EXPR' | ls | runs | log [RUN] | resume [RUN] | stop [RUN]
+       pipette save NAME 'EXPR' | ls | runs | log [-f] [RUN] | wait [RUN] | resume [RUN] | stop [RUN]
 
 steps
   claude "prompt"       an agent: claude, claude:opus, codex, codex:MODEL, ollama:MODEL, openai:MODEL, mock
@@ -54,11 +58,13 @@ templates (in prompts and text)
 
 options
   -n, --dry-run     show the plan and the exact commands; run nothing
+  --bg              run in the background: prints the run id; then `pipette wait RUN` or `pipette log -f RUN`
   --json            print {"ok","exit","output","run","calls","cost_usd","steps",...} instead of text
   --mock            swap every model for a free stand-in
   --max-calls N     agent calls allowed (default 50)     --max-cost USD   dollars allowed (claude reports cost)
   --max-iter N      cap for * loops (default 10)         --timeout 30m    wall-clock limit
   -j N              agent calls at once (default 4)      --log FILE       history file behind {log}
+  --retries N       retries for rate limits, 5xx and dropped connections (default 2; waits 10s, 30s, ...)
   -q, -v            no progress / more progress on stderr
 
 exit: 0 passed · 1 a check failed · 2 bad pipeline · 3 limit reached · 4 a step crashed · 130 interrupted
@@ -71,8 +77,9 @@ examples
   pipette '(codex! "Make the tests pass: {task}" | `pytest -q`? | claude "Review the change."?)*5' "fix #42"
 """
 
-SUBCOMMANDS = ("save", "ls", "runs", "log", "resume", "stop", "help")
-DEFAULTS = {"max_calls": 50, "max_cost": None, "max_iter": 10, "timeout": None, "parallel": 4}
+SUBCOMMANDS = ("save", "ls", "runs", "log", "wait", "resume", "stop", "help")
+DEFAULTS = {"max_calls": 50, "max_cost": None, "max_iter": 10, "timeout": None, "parallel": 4, "retries": 2}
+RUN_LIMITS = ("max_iter", "timeout", "parallel", "retries")  # kept in meta.json; calls and cost live in the ledger
 
 
 def err(msg: str):
@@ -92,6 +99,7 @@ def add_limit_args(p: argparse.ArgumentParser):
     p.add_argument("--max-iter", type=int)
     p.add_argument("--timeout", type=parse_duration)
     p.add_argument("-j", "--parallel", type=int)
+    p.add_argument("--retries", type=int)
     p.add_argument("--json", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -121,6 +129,7 @@ class Prepared:
     specs: dict
     problems: list
     counted: set  # ids of agent steps that cost budget when run for real (even under --mock)
+    worktrees: bool = False  # two or more editing agents run in parallel
 
 
 def make_resolver(cwd: Path, cfg: store.Config):
@@ -154,7 +163,10 @@ def prepare(src: str, cwd: Path, cfg: store.Config, mock: bool, resolver=None) -
         why = agents.check_available(spec)
         if why:
             problems.append(why)
-    return Prepared(shown, canon, ast, specs, list(dict.fromkeys(problems)), counted)
+    wt = needs_worktrees(ast)
+    if wt and worktree.head(cwd) is None:
+        problems.append("parallel editing agents (!) each get a git worktree: run this in a git repo with a commit")
+    return Prepared(shown, canon, ast, specs, list(dict.fromkeys(problems)), counted, wt)
 
 
 def max_calls(n: lang.Node, counted: set, max_iter: int) -> float:
@@ -219,14 +231,23 @@ def show_plan(p: Prepared, cfg: store.Config, lim: dict, as_json: bool) -> int:
 # --------------------------------------------------------------------------- running
 
 
+SOCKET_GRACE = 0.25  # seconds a socket stdin gets to show data or EOF before we call it "no input"
+
+
 def stdin_is_piped() -> bool:
-    """True when something was piped or redirected in. A terminal, /dev/null or an agent's
-    never-closed character device is not input, and reading one could block forever."""
+    """True when something was piped or redirected in. A terminal or /dev/null is not input.
+    Node-based agents (Claude Code's shell among them) give children a socket that never
+    closes; reading it would block forever, so a socket counts only if it is readable at once."""
     try:
-        mode = os.fstat(sys.stdin.fileno()).st_mode
+        fd = sys.stdin.fileno()
+        mode = os.fstat(fd).st_mode
     except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
         return isinstance(sys.stdin, io.StringIO)  # tests hand us a StringIO
-    return stat.S_ISFIFO(mode) or stat.S_ISREG(mode) or stat.S_ISSOCK(mode)
+    if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
+        return True
+    if stat.S_ISSOCK(mode):
+        return bool(select.select([fd], [], [], SOCKET_GRACE)[0])
+    return False
 
 
 def read_input(arg: Optional[str]) -> str:
@@ -249,9 +270,15 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
     env = dict(os.environ, PIPETTE_RUN=run.id, PIPETTE_DEPTH=str(depth + 1),
                PIPETTE_LEDGERS=os.pathsep.join([str(run.ledger_path)] + parents))
     show = (sys.stderr.isatty() or args.verbose) and not args.quiet
+    try:
+        trees = Worktrees(Path(meta["cwd"]), meta["git_base"], run.dir / "worktrees", run.id) if meta.get("git_base") else None
+    except GitError as e:
+        err(str(e))
+        return 4
     engine = Engine(
         p.ast, task=task, run=run, budget=budget, specs=p.specs, log_path=Path(meta["log_path"]),
         max_iter=lim["max_iter"], parallel=lim["parallel"],
+        retries=lim["retries"], retry_delay=float(os.environ.get("PIPETTE_RETRY_DELAY", "10")), worktrees=trees,
         deadline=time.time() + lim["timeout"] if lim["timeout"] else None,
         progress=Progress(show), env=env, cache=cache, logged=logged,
     )
@@ -273,7 +300,7 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
         error, code, status = "interrupted", 130, "interrupted"
     except LimitExceeded as e:
         error, code, status = str(e), 3, "limit"
-    except (AgentError, StepError) as e:
+    except (AgentError, StepError, GitError) as e:
         error, code, status = str(e), 4, "error"
     finally:
         for s, h in old.items():
@@ -282,6 +309,8 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
             engine.abort()
 
     elapsed = time.time() - t0
+    if result is not None:
+        (run.dir / "output.txt").write_text(result.text)
     totals = budget.totals()
     run.update(status=status, exit=code, pid=None, finished=time.time(),
                calls=totals["calls"], cost=totals["cost"], error=error)
@@ -306,12 +335,32 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
     return code
 
 
+def spawn_background(run: Run, args) -> int:
+    """Hand a prepared run to a detached `pipette resume --detached`. Its stdout goes to
+    stdout.txt and its progress lines to progress.log, both in the run directory."""
+    with open(run.dir / "stdout.txt", "ab") as out, open(run.dir / "progress.log", "ab") as log:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "pipette", "resume", run.id, "--detached", "-v"],
+            stdin=subprocess.DEVNULL, stdout=out, stderr=log, cwd=run.meta()["cwd"], start_new_session=True,
+        )
+    run.update(status="running", pid=child.pid, background=True)
+    if args.json:
+        print(json.dumps({"ok": True, "run": run.id, "status": "running", "pid": child.pid}))
+    else:
+        print(run.id)
+        if not args.quiet:
+            err(f"running in the background (pid {child.pid}). Then: pipette wait {run.id} · "
+                f"pipette log -f {run.id} · pipette stop {run.id}")
+    return 0
+
+
 def cmd_run(argv: list) -> int:
     ap = argparse.ArgumentParser(prog="pipette", add_help=False)
     ap.add_argument("expr", nargs="?")
     ap.add_argument("input", nargs="?")
     ap.add_argument("-f", "--file")
     ap.add_argument("-n", "--dry-run", action="store_true")
+    ap.add_argument("--bg", action="store_true")
     ap.add_argument("--mock", action="store_true")
     ap.add_argument("--log")
     ap.add_argument("-h", "--help", action="store_true")
@@ -367,11 +416,17 @@ def cmd_run(argv: list) -> int:
 
     task = read_input(args.input)
     log_path = str(Path(args.log).expanduser().resolve()) if args.log else None
+    git_base = worktree.head(cwd) if p.worktrees else None
+    if git_base and worktree.dirty(cwd) and not args.quiet:
+        err("note: uncommitted changes are not in the agents' worktrees; they start from HEAD")
     run = Run.create({
         "expr": p.canon, "source": src, "task": task, "cwd": str(cwd), "mock": args.mock, "log_path": log_path,
-        "limits": {k: lim[k] for k in ("max_iter", "timeout", "parallel")},
+        "git_base": git_base,
+        "limits": {k: lim[k] for k in RUN_LIMITS},
     })
     Ledger.create(run.ledger_path, lim["max_calls"], lim["max_cost"])
+    if args.bg:
+        return spawn_background(run, args)
     return execute(run, p, task, lim, args)
 
 
@@ -381,6 +436,8 @@ def cmd_run(argv: list) -> int:
 def cmd_resume(argv: list) -> int:
     ap = argparse.ArgumentParser(prog="pipette resume", description="Continue a run from its journal.")
     ap.add_argument("run", nargs="?", help="run id, a unique prefix/suffix of one, or omit for the latest")
+    ap.add_argument("--bg", action="store_true", help="resume in the background")
+    ap.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)  # the background worker itself
     add_limit_args(ap)
     args = ap.parse_args(argv)
     try:
@@ -389,7 +446,7 @@ def cmd_resume(argv: list) -> int:
         err(str(e))
         return 2
     meta = run.meta()
-    if meta.get("status") == "running" and store.pid_alive(meta.get("pid")):
+    if not args.detached and meta.get("status") == "running" and store.pid_alive(meta.get("pid")):
         err(f"run {run.id} is still running (pid {meta['pid']}); `pipette stop {run.id}` first")
         return 2
     try:
@@ -411,12 +468,14 @@ def cmd_resume(argv: list) -> int:
     Ledger(run.ledger_path).set_limits(args.max_calls, args.max_cost)
     led = Ledger(run.ledger_path).read()
     lim["max_calls"], lim["max_cost"] = led.get("max_calls"), led.get("max_cost")
-    run.update(limits={k: lim[k] for k in ("max_iter", "timeout", "parallel")})
+    run.update(limits={k: lim[k] for k in RUN_LIMITS})
     run.stop_path.unlink(missing_ok=True)
     journal = run.journal()
     cache = {r["key"]: r for r in journal if "key" in r}
     logged = {r["logged"] for r in journal if "logged" in r}
-    if not args.quiet:
+    if args.bg:
+        return spawn_background(run, args)
+    if not args.quiet and not args.detached:
         err(f"resuming {run.id}: {len(cache)} finished steps in the journal")
     return execute(run, p, meta.get("task", ""), lim, args, cache=cache, logged=logged)
 
@@ -461,10 +520,7 @@ def cmd_runs(argv: list) -> int:
     runs = Run.all()[: None if args.all else 20]
     rows = []
     for r in runs:
-        m = r.meta()
-        status = m.get("status", "?")
-        if status == "running" and not store.pid_alive(m.get("pid")):
-            status = "died"
+        m, status = run_state(r)
         led = Ledger(r.ledger_path).read()
         rows.append({"id": r.id, "status": status, "calls": led.get("calls", 0), "cost": led.get("cost", 0.0),
                      "age": _age(m.get("started")), "expr": m.get("source") or m.get("expr", "")})
@@ -480,10 +536,19 @@ def cmd_runs(argv: list) -> int:
     return 0
 
 
-def cmd_log(argv: list) -> int:
-    ap = argparse.ArgumentParser(prog="pipette log", description="Show a run's loop history, or its steps.")
+def run_state(run: Run) -> tuple:
+    """(meta, status) where a 'running' run whose process is gone reads as 'died'."""
+    m = run.meta()
+    status = m.get("status", "?")
+    if status == "running" and m.get("pid") and not store.pid_alive(m["pid"]):
+        status = "died"
+    return m, status
+
+
+def cmd_wait(argv: list) -> int:
+    ap = argparse.ArgumentParser(prog="pipette wait", description="Wait for a run to finish and print its output.")
     ap.add_argument("run", nargs="?")
-    ap.add_argument("-s", "--steps", action="store_true", help="list every journaled step instead")
+    ap.add_argument("--timeout", type=parse_duration, help="give up after this long (exit 124)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
@@ -491,6 +556,83 @@ def cmd_log(argv: list) -> int:
     except LookupError as e:
         err(str(e))
         return 2
+    give_up = time.time() + args.timeout if args.timeout else None
+    while True:
+        meta, status = run_state(run)
+        if status != "running":
+            break
+        if give_up and time.time() >= give_up:
+            if args.json:
+                print(json.dumps({"ok": False, "exit": 124, "status": "running", "run": run.id}))
+            err(f"{run.id} is still running")
+            return 124
+        time.sleep(0.3)
+    out_path = run.dir / "output.txt"
+    output = out_path.read_text() if out_path.is_file() else None
+    code = 4 if status == "died" else int(meta.get("exit", 4))
+    error = f"the run's process died; pipette resume {run.id}" if status == "died" else meta.get("error")
+    if args.json:
+        led = Ledger(run.ledger_path).read()
+        print(json.dumps({"ok": code == 0, "exit": code, "status": status, "output": output, "error": error,
+                          "run": run.id, "calls": led.get("calls", 0), "cost_usd": led.get("cost", 0.0),
+                          "log": meta.get("log_path")}, indent=2, ensure_ascii=False))
+    else:
+        if output:
+            sys.stdout.write(output if output.endswith("\n") else output + "\n")
+        if error:
+            err(error)
+    return code
+
+
+def step_line(s: dict) -> str:
+    mark = "✓" if s["ok"] else "✗"
+    money = f" ${s['cost']:.4f}" if s.get("cost") else ""
+    where = f"[{s['iter']}] " if s.get("iter") else ""
+    return f"  {mark} {where}{s['label']}  {s['dur']}s{money}  → {lang.short(s['text'], 80)}"
+
+
+def follow(run: Run) -> int:
+    """Print journal entries as they arrive until the run finishes."""
+    meta = run.meta()
+    print(f"run {run.id} · {meta.get('source') or meta.get('expr')}", flush=True)
+    with open(run.journal_path, "rb") as f:
+        while True:
+            line = f.readline()
+            if line.endswith(b"\n"):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if "key" in rec:
+                    print(step_line(rec), flush=True)
+                elif "logged" in rec:
+                    print(f"  · iteration {rec['logged'].split('@', 1)[1]} done", flush=True)
+                continue
+            if line:
+                f.seek(-len(line), 1)  # half-written line: read it again once it's complete
+            meta, status = run_state(run)
+            if status != "running":
+                led = Ledger(run.ledger_path).read()
+                money = f" · ${led.get('cost', 0):.4f}" if led.get("cost") else ""
+                print(f"{status} · {led.get('calls', 0)} calls{money}" + (f" · {meta['error']}" if meta.get("error") else ""))
+                return 0
+            time.sleep(0.3)
+
+
+def cmd_log(argv: list) -> int:
+    ap = argparse.ArgumentParser(prog="pipette log", description="Show a run's loop history, or its steps.")
+    ap.add_argument("run", nargs="?")
+    ap.add_argument("-s", "--steps", action="store_true", help="list every journaled step instead")
+    ap.add_argument("-f", "--follow", action="store_true", help="print steps as they finish, until the run ends")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        run = Run.find(args.run)
+    except LookupError as e:
+        err(str(e))
+        return 2
+    if args.follow:
+        return follow(run)
     meta = run.meta()
     steps = [r for r in run.journal() if "key" in r]
     if args.json:
@@ -504,10 +646,7 @@ def cmd_log(argv: list) -> int:
         print(f"(no loop history in {log}; showing steps)")
     print(f"run {run.id} · {meta.get('status')} · {meta.get('source') or meta.get('expr')}")
     for s in steps:
-        mark = "✓" if s["ok"] else "✗"
-        money = f" ${s['cost']:.4f}" if s.get("cost") else ""
-        where = f"[{s['iter']}] " if s.get("iter") else ""
-        print(f"  {mark} {where}{s['label']}  {s['dur']}s{money}  → {lang.short(s['text'], 80)}")
+        print(step_line(s))
     return 0
 
 
@@ -578,7 +717,7 @@ def main(argv: Optional[list] = None) -> int:
         if cmd == "help":
             print(HELP)
             return 0
-        return {"save": cmd_save, "ls": cmd_ls, "runs": cmd_runs, "log": cmd_log,
+        return {"save": cmd_save, "ls": cmd_ls, "runs": cmd_runs, "log": cmd_log, "wait": cmd_wait,
                 "resume": cmd_resume, "stop": cmd_stop}[cmd](rest)
     try:
         return cmd_run(argv)

@@ -451,7 +451,9 @@ def tree(n: Node, max_iter: int = 10, detail: Optional[Callable] = None) -> list
         if isinstance(x, Seq):
             return f"pipe ({len(x.items)} steps, stops at the first failure)"
         if isinstance(x, Par):
-            return f"parallel ×{len(x.items)} (same input, outputs merged)"
+            writers = [c for c in x.items if any(isinstance(a, Agent) and a.write for a in walk(c))]
+            extra = "; each editing branch gets its own git worktree" if len(writers) >= 2 else ""
+            return f"parallel ×{len(x.items)} (same input, outputs merged{extra})"
         if isinstance(x, Cond):
             return "branch"
         if isinstance(x, Loop):

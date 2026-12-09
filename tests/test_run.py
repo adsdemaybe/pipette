@@ -209,7 +209,7 @@ def test_dry_run_counts_real_calls_under_mock(capsys):
     assert code == 0 and "at most 6" in out
 
 
-def test_examples_parse(capsys):
+def test_examples_parse(capsys, repo):  # compete.pipe needs a git repo
     root = Path(__file__).resolve().parents[1] / "examples"
     for f in root.glob("*.pipe"):
         assert run(capsys, "-n", "--mock", "-f", str(f))[0] == 0, f
@@ -220,3 +220,181 @@ def test_json_errors_are_json(capsys):
     assert code == 2 and data["ok"] is False and "no &&" in data["error"]
     code, data = run_json(capsys, "nosuchagent")
     assert code == 2 and "unknown agent" in data["error"]
+
+
+# --------------------------------------------------------------------------- HTTP agents and retries
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    """An OpenAI-compatible server. Queue HTTP statuses in `.fail`; it answers "echo: <prompt>"."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            server.requests.append(body)
+            if server.fail:
+                self.send_response(server.fail.pop(0))
+                self.end_headers()
+                self.wfile.write(b'{"error": "nope"}')
+                return
+            prompt = body["messages"][-1]["content"]
+            reply = {"choices": [{"message": {"content": f"<think>hmm</think>echo: {prompt}"}}],
+                     "usage": {"prompt_tokens": 1000, "completion_tokens": 500}}
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.requests, server.fail = [], []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Path(".pipette").mkdir(exist_ok=True)
+    Path(".pipette/config.toml").write_text(
+        f'[agents.local]\nurl = "http://127.0.0.1:{server.server_port}/v1"\nmodel = "tiny"\nprice = [2.0, 10.0]\n'
+        '[agents.flaky]\ncmd = ["sh", "-c", "if [ -f tried ]; then cat; else touch tried; exit 1; fi"]\nretry = true\n'
+    )
+    monkeypatch.setenv("PIPETTE_RETRY_DELAY", "0.01")
+    yield server
+    server.shutdown()
+
+
+def test_http_agent_strips_thinking_and_prices_tokens(capsys, fake_llm):
+    code, data = run_json(capsys, 'local "say hi"')
+    assert code == 0 and data["output"] == "echo: say hi"
+    assert fake_llm.requests[0]["model"] == "tiny"
+    assert data["cost_usd"] == pytest.approx((1000 * 2.0 + 500 * 10.0) / 1e6)
+
+
+def test_transient_errors_are_retried(capsys, fake_llm):
+    fake_llm.fail = [503, 429]
+    code, data = run_json(capsys, 'local "hi"')
+    assert code == 0 and data["output"] == "echo: hi"
+    assert data["calls"] == 3  # every attempt is charged
+
+
+def test_retries_give_up_and_permanent_errors_do_not_retry(capsys, fake_llm):
+    fake_llm.fail = [503, 503, 503]
+    code, data = run_json(capsys, "--retries", "1", 'local "hi"')
+    assert code == 4 and "HTTP 503" in data["error"] and data["calls"] == 2
+    fake_llm.fail = [400]
+    code, data = run_json(capsys, 'local "hi"')
+    assert code == 4 and data["calls"] == 1
+
+
+def test_cmd_agent_marked_retry(capsys, fake_llm):
+    code, data = run_json(capsys, 'flaky "x"')
+    assert code == 0 and data["output"] == "x" and data["calls"] == 2
+
+
+# --------------------------------------------------------------------------- background runs
+
+
+def test_background_run_then_wait(capsys):
+    code, data = run_json(capsys, "--bg", '"hi" | `tr a-z A-Z`')
+    assert code == 0 and data["status"] == "running"
+    code, out, _ = run(capsys, "wait", data["run"])
+    assert (code, out) == (0, "HI\n")
+
+
+def test_background_stop_wait_and_follow(capsys):
+    code, out, _ = run(capsys, "-q", "--bg", '(`sleep 0.2; echo tick {i}`)**')
+    run_id = out.strip()
+    code, out, err = run(capsys, "wait", run_id, "--timeout", "0.5")
+    assert code == 124 and "still running" in err
+    assert run(capsys, "stop", run_id)[0] == 0
+    code, out, _ = run(capsys, "wait", run_id)
+    assert code == 130
+    code, out, _ = run(capsys, "log", "-f", run_id)
+    assert code == 0 and "tick 1" in out and "iteration 1 done" in out and out.rstrip().endswith("stopped by `pipette stop`")
+
+
+def test_background_resume(capsys):
+    code, _, _ = run(capsys, "--max-calls", "1", '(echo "ping {i}")**')
+    assert code == 3
+    code, out, _ = run(capsys, "resume", "-q", "--bg", "--max-calls", "3")
+    assert code == 0
+    assert run(capsys, "wait", out.strip())[0] == 3
+    assert json.loads(Run.find().ledger_path.read_text())["calls"] == 3
+
+
+# --------------------------------------------------------------------------- worktrees for parallel editors
+
+import subprocess
+
+
+@pytest.fixture
+def repo(monkeypatch):
+    for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                 "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}.items():
+        monkeypatch.setenv(k, v)
+    g = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+    g("init", "-q", "-b", "main")
+    Path("README").write_text("hi\n")
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text(
+        '[agents.writer]\ncmd = ["sh", "-c", "echo \\"$(cat)\\" > \\"$(basename $PWD).txt\\"; echo wrote in $PWD"]\n'
+    )
+    g("add", "-A")
+    g("commit", "-qm", "init")
+    return g
+
+
+def test_parallel_editors_get_their_own_worktrees(capsys, repo):
+    code, out, _ = run(capsys, '(writer! "plan A" & writer! "plan B") | `cat`')
+    assert code == 0, out
+    branches = repo("branch", "--list", "pipette/*").split()
+    assert len(branches) == 2
+    assert out.count("[work is on git branch pipette/") == 2 and "1 file changed" in out
+    for b in branches:  # each branch has its own commit with its own file
+        assert len(repo("diff", "--name-only", "main", b).split()) == 1
+    assert repo("status", "--porcelain").strip() == ""  # the main checkout is untouched
+    assert len(repo("worktree", "list").splitlines()) == 1  # worktrees removed, branches kept
+
+
+def test_single_editor_works_in_place(capsys, repo):
+    code, out, _ = run(capsys, 'writer! "only one" & mock "reader"')
+    assert code == 0 and "work is on git branch" not in out
+    assert repo("branch", "--list", "pipette/*").strip() == ""
+    assert "?? " in repo("status", "--porcelain")  # it wrote here
+
+
+def test_parallel_editors_need_git(capsys):
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text('[agents.writer]\ncmd = "cat"\n')
+    code, data = run_json(capsys, '(writer! & writer!)', "x")
+    assert code == 2 and "git" in data["error"]
+    code, out, _ = run(capsys, "-n", '(writer! "a" & writer! "b")')
+    assert "own git worktree" in out
+
+
+def test_socket_stdin_that_never_closes_is_not_input(capsys, monkeypatch):
+    import socket
+    import time
+
+    ours, theirs = socket.socketpair()
+    monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
+    t0 = time.time()
+    code, out, _ = run(capsys, '"no input: [{}]"')
+    assert (code, out) == (0, "no input: []\n") and time.time() - t0 < 5
+    theirs.close()
+    ours.close()
+
+
+def test_socket_stdin_with_data_is_input(capsys, monkeypatch):
+    import socket
+
+    ours, theirs = socket.socketpair()
+    theirs.sendall(b"piped text")
+    theirs.close()
+    monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
+    assert run(capsys, "`cat`")[:2] == (0, "piped text\n")
+    ours.close()
