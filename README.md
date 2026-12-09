@@ -113,13 +113,14 @@ retry = true            # treat its failures as transient (see --retries)
 Every run gets a directory in `~/.local/state/pipette/runs/<id>/` holding the canonical pipeline, the input, a journal of every finished step, a ledger of calls and dollars, and the loop log.
 
 - **Resume.** `pipette resume [RUN]` re-runs the pipeline from the top. Steps already in the journal return their recorded output instantly, so the run fast-forwards to where it stopped and continues. A step that was running when the run stopped is run again, and side effects that already finished are not repeated. After a limit stops a run, `pipette resume --max-calls 200` continues it with a bigger budget.
+- **Background.** `pipette --bg 'EXPR'` checks the pipeline, starts it detached, and prints only the run id. Then `pipette wait RUN` prints its output and exits with its exit code (or 124 if `--timeout` runs out first), and `pipette log -f RUN` shows steps as they finish. `pipette resume --bg` continues a run in the background.
 - **Stop.** `pipette stop` asks the latest running run to stop before its next step. `--now` also interrupts the current step. Ctrl-C does the same thing. Either way the run can be resumed.
 - **Log.** Each loop iteration's outcome is appended to the run's `log.md`, and `{log}` gives the latest entries to a prompt. `--log RESEARCH.md` points this at a file you choose, so you can keep it across runs, in the repo, where agents can read it too. `pipette log` prints it, and `pipette log --steps` lists every step.
 - **Retries.** Rate limits, 5xx errors, overloads and dropped connections are retried after 10s, then 30s (`--retries`, default 2). Every attempt counts against the budget. Errors that would fail the same way again, like a bad request or a missing CLI, are not retried.
 - **Limits.** `--max-calls` (default 50) caps agent calls, `--max-cost` caps dollars, `--timeout` caps wall-clock time, and `--max-iter` caps `*` loops. `pipette -n` shows the worst-case number of calls before you spend anything.
 - **Nesting.** Agents may call pipette themselves. A nested pipette charges the calls and dollars it spends to every pipette above it, so an agent cannot get around the top-level budget. Nesting stops at depth 3 (`PIPETTE_MAX_DEPTH`).
 
-Exit codes: `0` passed · `1` a check failed (or a `*` loop ran out of rounds) · `2` bad pipeline or unknown agent · `3` a limit was reached · `4` a step crashed · `130` interrupted or stopped.
+Exit codes: `0` passed · `1` a check failed (or a `*` loop ran out of rounds) · `2` bad pipeline or unknown agent · `3` a limit was reached · `4` a step crashed · `130` interrupted or stopped · `124` `pipette wait --timeout` gave up while the run continues.
 
 ## For agents calling pipette
 
@@ -131,7 +132,9 @@ Paste this into a `CLAUDE.md` or `AGENTS.md`:
 - Parallel opinions: pipette --json '(claude:opus & codex) "<question>" | claude "Merge these."'
 - Use -n first to check syntax and see the worst-case number of calls. Always pass --max-calls and --max-cost.
 - --json returns {ok, exit, output, error, run, calls, cost_usd, steps}. Exit codes: 0 pass, 1 check failed,
-  2 bad pipeline, 3 limit, 4 crash. Long runs: run in the background, then `pipette log` / `pipette resume`.
+  2 bad pipeline, 3 limit, 4 crash.
+- Anything that may outlast your shell timeout: RUN=$(pipette --bg '...'), then `pipette wait $RUN --timeout 5m`
+  (exit 124 means still running; wait again) and `pipette log $RUN` to see progress.
 ```
 
 ## The three motivating loops

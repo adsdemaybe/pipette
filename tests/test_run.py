@@ -293,3 +293,34 @@ def test_retries_give_up_and_permanent_errors_do_not_retry(capsys, fake_llm):
 def test_cmd_agent_marked_retry(capsys, fake_llm):
     code, data = run_json(capsys, 'flaky "x"')
     assert code == 0 and data["output"] == "x" and data["calls"] == 2
+
+
+# --------------------------------------------------------------------------- background runs
+
+
+def test_background_run_then_wait(capsys):
+    code, data = run_json(capsys, "--bg", '"hi" | `tr a-z A-Z`')
+    assert code == 0 and data["status"] == "running"
+    code, out, _ = run(capsys, "wait", data["run"])
+    assert (code, out) == (0, "HI\n")
+
+
+def test_background_stop_wait_and_follow(capsys):
+    code, out, _ = run(capsys, "-q", "--bg", '(`sleep 0.2; echo tick {i}`)**')
+    run_id = out.strip()
+    code, out, err = run(capsys, "wait", run_id, "--timeout", "0.5")
+    assert code == 124 and "still running" in err
+    assert run(capsys, "stop", run_id)[0] == 0
+    code, out, _ = run(capsys, "wait", run_id)
+    assert code == 130
+    code, out, _ = run(capsys, "log", "-f", run_id)
+    assert code == 0 and "tick 1" in out and "iteration 1 done" in out and out.rstrip().endswith("stopped by `pipette stop`")
+
+
+def test_background_resume(capsys):
+    code, _, _ = run(capsys, "--max-calls", "1", '(echo "ping {i}")**')
+    assert code == 3
+    code, out, _ = run(capsys, "resume", "-q", "--bg", "--max-calls", "3")
+    assert code == 0
+    assert run(capsys, "wait", out.strip())[0] == 3
+    assert json.loads(Run.find().ledger_path.read_text())["calls"] == 3
