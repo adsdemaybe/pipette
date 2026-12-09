@@ -46,7 +46,26 @@ class UnknownAgent(Exception):
 
 
 class AgentError(Exception):
+    """An agent call failed. `transient` failures (rate limits, overload, dropped
+    connections) are worth retrying; the rest would fail the same way again."""
+
     exit_code = 4
+
+    def __init__(self, msg: str, transient: bool = False):
+        super().__init__(msg)
+        self.transient = transient
+
+
+TRANSIENT_RE = re.compile(
+    r"rate.?limit|too many requests|\b(?:408|429|500|502|503|504|529)\b|overloaded|timed? ?out|temporar"
+    r"|connection (?:reset|refused|closed|error)|ECONNRESET|network error|stream disconnected|try again",
+    re.I,
+)
+TRANSIENT_HTTP = {408, 409, 425, 429}
+
+
+def looks_transient(text: str) -> bool:
+    return bool(TRANSIENT_RE.search(text or ""))
 
 
 @dataclass
@@ -63,6 +82,8 @@ class Spec:
     args: list = field(default_factory=list)
     write_args: list = field(default_factory=list)
     timeout: Optional[float] = None
+    retry: bool = False  # cmd agents: treat every failure as transient
+    price: Optional[tuple] = None  # http agents: ($ per 1M input tokens, $ per 1M output tokens)
 
     @property
     def counted(self) -> bool:
@@ -110,6 +131,10 @@ def resolve(name: str, cfg_agents: dict, _seen: tuple = ()) -> Spec:
             spec.write_args = list(c["write_args"])
         if "timeout" in c:
             spec.timeout = float(c["timeout"])
+        if "retry" in c:
+            spec.retry = bool(c["retry"])
+        if "price" in c:
+            spec.price = tuple(float(x) for x in c["price"])
         return spec
 
     if base == "claude":
@@ -216,15 +241,17 @@ def _claude(spec: Spec, prompt: str, write: bool, run: Runner, remaining_cost: O
     try:
         d = json.loads(out)
     except ValueError:
-        if rc != 0:
-            raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}") from None
+        if rc != 0:  # no JSON at all: the CLI died or never reached the API
+            raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}", transient=True) from None
         return Out(out.strip())
     cost = float(d.get("total_cost_usd") or 0)
     if d.get("is_error") or d.get("subtype", "success") != "success":
-        why = d.get("result") or d.get("subtype") or "error"
+        why = str(d.get("result") or d.get("subtype") or "error")
         if "budget" in str(d.get("subtype", "")):
             raise LimitExceeded(f"{spec.name} stopped at the cost limit")
-        raise AgentError(f"{spec.name}: {_tail(str(why))}")
+        status = d.get("api_error_status")
+        transient = (isinstance(status, int) and (status in TRANSIENT_HTTP or status >= 500)) or looks_transient(why)
+        raise AgentError(f"{spec.name}: {_tail(why)}", transient=transient)
     return Out(str(d.get("result", "")), cost, {"session": d.get("session_id"), "turns": d.get("num_turns")})
 
 
@@ -240,7 +267,7 @@ def _codex(spec: Spec, prompt: str, write: bool, run: Runner) -> Out:
         argv += spec.args + ["-"]
         rc, out, err = run(argv, prompt)
         if rc != 0:
-            raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}")
+            raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}", transient=looks_transient(err + out))
         text = Path(last).read_text().strip()
         return Out(text or out.strip())
     finally:
@@ -264,14 +291,20 @@ def _http(spec: Spec, prompt: str, timeout: Optional[float]) -> Out:
         with urllib.request.urlopen(req, timeout=timeout or 900) as r:
             d = json.load(r)
     except urllib.error.HTTPError as e:
-        raise AgentError(f"{spec.name}: HTTP {e.code} from {url}: {_tail(e.read().decode(errors='replace'), 400)}") from None
+        transient = e.code in TRANSIENT_HTTP or e.code >= 500
+        detail = _tail(e.read().decode(errors="replace"), 400)
+        raise AgentError(f"{spec.name}: HTTP {e.code} from {url}: {detail}", transient=transient) from None
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise AgentError(f"{spec.name}: cannot reach {url}: {getattr(e, 'reason', e)}") from None
+        raise AgentError(f"{spec.name}: cannot reach {url}: {getattr(e, 'reason', e)}", transient=True) from None
     try:
         text = d["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         raise AgentError(f"{spec.name}: unexpected response: {_tail(json.dumps(d), 400)}") from None
-    return Out(THINK_RE.sub("", text), 0.0, {"usage": d.get("usage")})
+    usage = d.get("usage") or {}
+    cost = 0.0
+    if spec.price:
+        cost = (usage.get("prompt_tokens", 0) * spec.price[0] + usage.get("completion_tokens", 0) * spec.price[1]) / 1e6
+    return Out(THINK_RE.sub("", text), cost, {"usage": usage})
 
 
 def _cmd(spec: Spec, prompt: str, write: bool, run: Runner) -> Out:
@@ -282,7 +315,7 @@ def _cmd(spec: Spec, prompt: str, write: bool, run: Runner) -> Out:
         stdin = prompt
     rc, out, err = run(argv, stdin)
     if rc != 0:
-        raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}")
+        raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}", transient=spec.retry)
     return Out(out.strip())
 
 

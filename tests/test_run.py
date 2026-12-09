@@ -220,3 +220,76 @@ def test_json_errors_are_json(capsys):
     assert code == 2 and data["ok"] is False and "no &&" in data["error"]
     code, data = run_json(capsys, "nosuchagent")
     assert code == 2 and "unknown agent" in data["error"]
+
+
+# --------------------------------------------------------------------------- HTTP agents and retries
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    """An OpenAI-compatible server. Queue HTTP statuses in `.fail`; it answers "echo: <prompt>"."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            server.requests.append(body)
+            if server.fail:
+                self.send_response(server.fail.pop(0))
+                self.end_headers()
+                self.wfile.write(b'{"error": "nope"}')
+                return
+            prompt = body["messages"][-1]["content"]
+            reply = {"choices": [{"message": {"content": f"<think>hmm</think>echo: {prompt}"}}],
+                     "usage": {"prompt_tokens": 1000, "completion_tokens": 500}}
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.requests, server.fail = [], []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Path(".pipette").mkdir(exist_ok=True)
+    Path(".pipette/config.toml").write_text(
+        f'[agents.local]\nurl = "http://127.0.0.1:{server.server_port}/v1"\nmodel = "tiny"\nprice = [2.0, 10.0]\n'
+        '[agents.flaky]\ncmd = ["sh", "-c", "if [ -f tried ]; then cat; else touch tried; exit 1; fi"]\nretry = true\n'
+    )
+    monkeypatch.setenv("PIPETTE_RETRY_DELAY", "0.01")
+    yield server
+    server.shutdown()
+
+
+def test_http_agent_strips_thinking_and_prices_tokens(capsys, fake_llm):
+    code, data = run_json(capsys, 'local "say hi"')
+    assert code == 0 and data["output"] == "echo: say hi"
+    assert fake_llm.requests[0]["model"] == "tiny"
+    assert data["cost_usd"] == pytest.approx((1000 * 2.0 + 500 * 10.0) / 1e6)
+
+
+def test_transient_errors_are_retried(capsys, fake_llm):
+    fake_llm.fail = [503, 429]
+    code, data = run_json(capsys, 'local "hi"')
+    assert code == 0 and data["output"] == "echo: hi"
+    assert data["calls"] == 3  # every attempt is charged
+
+
+def test_retries_give_up_and_permanent_errors_do_not_retry(capsys, fake_llm):
+    fake_llm.fail = [503, 503, 503]
+    code, data = run_json(capsys, "--retries", "1", 'local "hi"')
+    assert code == 4 and "HTTP 503" in data["error"] and data["calls"] == 2
+    fake_llm.fail = [400]
+    code, data = run_json(capsys, 'local "hi"')
+    assert code == 4 and data["calls"] == 1
+
+
+def test_cmd_agent_marked_retry(capsys, fake_llm):
+    code, data = run_json(capsys, 'flaky "x"')
+    assert code == 0 and data["output"] == "x" and data["calls"] == 2

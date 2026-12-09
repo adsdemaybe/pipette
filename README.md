@@ -98,10 +98,12 @@ system = "Make the smallest change that fixes the problem."
 [agents.qwen]           # any OpenAI-compatible endpoint: llama.cpp, vLLM, LM Studio...
 url = "http://localhost:8080/v1"
 model = "qwen3-coder"
+price = [0.20, 0.60]    # optional: $ per 1M input/output tokens, so --max-cost counts it
 
 [agents.gemini]         # any CLI: the prompt goes on stdin, or wherever {prompt} appears
 cmd = ["gemini", "-p", "{prompt}"]
 write_args = ["--yolo"] # added when the step has !
+retry = true            # treat its failures as transient (see --retries)
 ```
 
 `--mock` swaps every model for a free stand-in, which is handy for checking that a loop's shape is right.
@@ -113,6 +115,7 @@ Every run gets a directory in `~/.local/state/pipette/runs/<id>/` holding the ca
 - **Resume.** `pipette resume [RUN]` re-runs the pipeline from the top. Steps already in the journal return their recorded output instantly, so the run fast-forwards to where it stopped and continues. A step that was running when the run stopped is run again, and side effects that already finished are not repeated. After a limit stops a run, `pipette resume --max-calls 200` continues it with a bigger budget.
 - **Stop.** `pipette stop` asks the latest running run to stop before its next step. `--now` also interrupts the current step. Ctrl-C does the same thing. Either way the run can be resumed.
 - **Log.** Each loop iteration's outcome is appended to the run's `log.md`, and `{log}` gives the latest entries to a prompt. `--log RESEARCH.md` points this at a file you choose, so you can keep it across runs, in the repo, where agents can read it too. `pipette log` prints it, and `pipette log --steps` lists every step.
+- **Retries.** Rate limits, 5xx errors, overloads and dropped connections are retried after 10s, then 30s (`--retries`, default 2). Every attempt counts against the budget. Errors that would fail the same way again, like a bad request or a missing CLI, are not retried.
 - **Limits.** `--max-calls` (default 50) caps agent calls, `--max-cost` caps dollars, `--timeout` caps wall-clock time, and `--max-iter` caps `*` loops. `pipette -n` shows the worst-case number of calls before you spend anything.
 - **Nesting.** Agents may call pipette themselves. A nested pipette charges the calls and dollars it spends to every pipette above it, so an agent cannot get around the top-level budget. Nesting stops at depth 3 (`PIPETTE_MAX_DEPTH`).
 
@@ -183,7 +186,7 @@ These are the choices that shape the language, and why:
 ### Known limits and next steps
 
 - `claude` steps run full Claude Code, so each call carries its agent context. That cost about $0.005 per call on Haiku and about $0.10 for a first Sonnet call in testing, mostly prompt-cache writes. Prefer `claude:haiku` or a local model for cheap text steps. In testing, `--tools ""` and `--system-prompt` made calls much larger, not smaller.
-- Codex and HTTP agents don't report dollars, so only `--max-calls` limits them. Per-token prices in the config would fix that.
+- Codex doesn't report dollars, so only `--max-calls` limits it. HTTP agents count dollars only when their config sets `price`.
 - Two write agents (`!`) in parallel share one checkout and can collide. Running each in its own `git worktree` is the natural next feature.
 - Agents forget everything between loop rounds; only the text carries over. Resuming the same Claude/Codex session across iterations (`--resume <session>`) would let a fixer remember what it tried.
 - The final step's output is printed when it finishes; it does not stream.

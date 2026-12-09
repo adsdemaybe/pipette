@@ -59,6 +59,7 @@ options
   --max-calls N     agent calls allowed (default 50)     --max-cost USD   dollars allowed (claude reports cost)
   --max-iter N      cap for * loops (default 10)         --timeout 30m    wall-clock limit
   -j N              agent calls at once (default 4)      --log FILE       history file behind {log}
+  --retries N       retries for rate limits, 5xx and dropped connections (default 2; waits 10s, 30s, ...)
   -q, -v            no progress / more progress on stderr
 
 exit: 0 passed · 1 a check failed · 2 bad pipeline · 3 limit reached · 4 a step crashed · 130 interrupted
@@ -72,7 +73,8 @@ examples
 """
 
 SUBCOMMANDS = ("save", "ls", "runs", "log", "resume", "stop", "help")
-DEFAULTS = {"max_calls": 50, "max_cost": None, "max_iter": 10, "timeout": None, "parallel": 4}
+DEFAULTS = {"max_calls": 50, "max_cost": None, "max_iter": 10, "timeout": None, "parallel": 4, "retries": 2}
+RUN_LIMITS = ("max_iter", "timeout", "parallel", "retries")  # kept in meta.json; calls and cost live in the ledger
 
 
 def err(msg: str):
@@ -92,6 +94,7 @@ def add_limit_args(p: argparse.ArgumentParser):
     p.add_argument("--max-iter", type=int)
     p.add_argument("--timeout", type=parse_duration)
     p.add_argument("-j", "--parallel", type=int)
+    p.add_argument("--retries", type=int)
     p.add_argument("--json", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -252,6 +255,7 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
     engine = Engine(
         p.ast, task=task, run=run, budget=budget, specs=p.specs, log_path=Path(meta["log_path"]),
         max_iter=lim["max_iter"], parallel=lim["parallel"],
+        retries=lim["retries"], retry_delay=float(os.environ.get("PIPETTE_RETRY_DELAY", "10")),
         deadline=time.time() + lim["timeout"] if lim["timeout"] else None,
         progress=Progress(show), env=env, cache=cache, logged=logged,
     )
@@ -369,7 +373,7 @@ def cmd_run(argv: list) -> int:
     log_path = str(Path(args.log).expanduser().resolve()) if args.log else None
     run = Run.create({
         "expr": p.canon, "source": src, "task": task, "cwd": str(cwd), "mock": args.mock, "log_path": log_path,
-        "limits": {k: lim[k] for k in ("max_iter", "timeout", "parallel")},
+        "limits": {k: lim[k] for k in RUN_LIMITS},
     })
     Ledger.create(run.ledger_path, lim["max_calls"], lim["max_cost"])
     return execute(run, p, task, lim, args)
@@ -411,7 +415,7 @@ def cmd_resume(argv: list) -> int:
     Ledger(run.ledger_path).set_limits(args.max_calls, args.max_cost)
     led = Ledger(run.ledger_path).read()
     lim["max_calls"], lim["max_cost"] = led.get("max_calls"), led.get("max_cost")
-    run.update(limits={k: lim[k] for k in ("max_iter", "timeout", "parallel")})
+    run.update(limits={k: lim[k] for k in RUN_LIMITS})
     run.stop_path.unlink(missing_ok=True)
     journal = run.journal()
     cache = {r["key"]: r for r in journal if "key" in r}

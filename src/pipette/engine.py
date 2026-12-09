@@ -140,11 +140,13 @@ class Progress:
 class Engine:
     def __init__(self, ast: Node, *, task: str, run: Run, budget: Budget, specs: dict, log_path: Path,
                  max_iter: int = 10, parallel: int = 4, deadline: Optional[float] = None,
+                 retries: int = 2, retry_delay: float = 10.0,
                  progress: Optional[Progress] = None, env: Optional[dict] = None,
                  cache: Optional[dict] = None, logged: Optional[set] = None):
         self.ast, self.task, self.run, self.budget, self.specs = ast, task, run, budget, specs
         self.log_path = Path(log_path)
         self.max_iter, self.deadline = max_iter, deadline
+        self.retries, self.retry_delay = retries, retry_delay
         self.progress = progress or Progress(False)
         self.env = env if env is not None else dict(os.environ)
         self.cache = cache or {}
@@ -371,11 +373,7 @@ class Engine:
             prompt = self.build_prompt(n, inp, fr, judge)
             if not prompt.strip():
                 raise StepError(f"{n.name} has nothing to do: give it a prompt or some input")
-            if spec.counted:
-                self.budget.reserve()
-            with self.sem:
-                out = agents.call(spec, prompt, write=n.write, run=self.run_proc,
-                                  remaining_cost=self.budget.remaining_cost(), timeout=self.time_left())
+            out = self.call_with_retries(spec, prompt, n, label, fr)
             self.budget.charge(out.cost)
             text = out.text.strip()
             if not judge:
@@ -384,6 +382,30 @@ class Engine:
             return self.gate(inp, ok, n.name, why), out.cost
 
         return self.leaf(n, inp, fr, label, go)
+
+    def call_with_retries(self, spec, prompt: str, n: Agent, label: str, fr: Frame):
+        """Call an agent; on a transient failure wait 1x, 3x, 9x retry_delay and try again.
+        Every attempt counts against the budget."""
+        attempt = 0
+        while True:
+            if spec.counted:
+                self.budget.reserve()
+            try:
+                with self.sem:
+                    return agents.call(spec, prompt, write=n.write, run=self.run_proc,
+                                       remaining_cost=self.budget.remaining_cost(), timeout=self.time_left())
+            except AgentError as e:
+                if not e.transient or attempt >= self.retries:
+                    raise
+                attempt += 1
+                delay = self.retry_delay * 3 ** (attempt - 1)
+                if self.deadline and time.time() + delay >= self.deadline:
+                    raise
+                self.progress.line(fr, f"↻ {label}{Progress.where(fr)}  {short(str(e), 80)}; "
+                                       f"retry {attempt}/{self.retries} in {delay:.0f}s")
+                if self.cancel.wait(delay):
+                    raise Interrupted("interrupted") from None
+                self.checkpoint()
 
     def build_prompt(self, n: Agent, inp: str, fr: Frame, judge: bool) -> str:
         if n.prompt is None:
