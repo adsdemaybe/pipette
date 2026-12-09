@@ -374,3 +374,27 @@ def test_parallel_editors_need_git(capsys):
     assert code == 2 and "git" in data["error"]
     code, out, _ = run(capsys, "-n", '(writer! "a" & writer! "b")')
     assert "own git worktree" in out
+
+
+def test_socket_stdin_that_never_closes_is_not_input(capsys, monkeypatch):
+    import socket
+    import time
+
+    ours, theirs = socket.socketpair()
+    monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
+    t0 = time.time()
+    code, out, _ = run(capsys, '"no input: [{}]"')
+    assert (code, out) == (0, "no input: []\n") and time.time() - t0 < 5
+    theirs.close()
+    ours.close()
+
+
+def test_socket_stdin_with_data_is_input(capsys, monkeypatch):
+    import socket
+
+    ours, theirs = socket.socketpair()
+    theirs.sendall(b"piped text")
+    theirs.close()
+    monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
+    assert run(capsys, "`cat`")[:2] == (0, "piped text\n")
+    ours.close()

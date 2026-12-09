@@ -112,6 +112,10 @@ url = "http://localhost:8080/v1"
 model = "qwen3-coder"
 price = [0.20, 0.60]    # optional: $ per 1M input/output tokens, so --max-cost counts it
 
+[agents.agy]            # Antigravity CLI; the prompt goes wherever {prompt} appears
+cmd = ["agy", "-p", "{prompt}", "--print-timeout", "15m"]
+write_args = ["--mode", "accept-edits"]   # added when the step has !
+
 [agents.gemini]         # any CLI: the prompt goes on stdin, or wherever {prompt} appears
 cmd = ["gemini", "-p", "{prompt}"]
 write_args = ["--yolo"] # added when the step has !

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -230,14 +231,23 @@ def show_plan(p: Prepared, cfg: store.Config, lim: dict, as_json: bool) -> int:
 # --------------------------------------------------------------------------- running
 
 
+SOCKET_GRACE = 0.25  # seconds a socket stdin gets to show data or EOF before we call it "no input"
+
+
 def stdin_is_piped() -> bool:
-    """True when something was piped or redirected in. A terminal, /dev/null or an agent's
-    never-closed character device is not input, and reading one could block forever."""
+    """True when something was piped or redirected in. A terminal or /dev/null is not input.
+    Node-based agents (Claude Code's shell among them) give children a socket that never
+    closes; reading it would block forever, so a socket counts only if it is readable at once."""
     try:
-        mode = os.fstat(sys.stdin.fileno()).st_mode
+        fd = sys.stdin.fileno()
+        mode = os.fstat(fd).st_mode
     except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
         return isinstance(sys.stdin, io.StringIO)  # tests hand us a StringIO
-    return stat.S_ISFIFO(mode) or stat.S_ISREG(mode) or stat.S_ISSOCK(mode)
+    if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
+        return True
+    if stat.S_ISSOCK(mode):
+        return bool(select.select([fd], [], [], SOCKET_GRACE)[0])
+    return False
 
 
 def read_input(arg: Optional[str]) -> str:
