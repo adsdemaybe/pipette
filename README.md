@@ -29,7 +29,8 @@ Requires Python 3.11+ and no other packages. To use agents, install the CLIs you
 | You write | It means |
 |---|---|
 | `claude "prompt"` | an agent step. Others: `claude:opus`, `codex`, `codex:MODEL`, `ollama:MODEL`, `openai:MODEL`, `mock` |
-| `codex! "fix it"` | `!` lets the agent edit files (claude: `acceptEdits`, codex: `--full-auto`) |
+| `claude! "fix it"` | `!` lets the agent edit files (claude: `acceptEdits`, codex: `--full-auto`) |
+| `claude!! "run it"` | `!!` lets the agent edit files and run any shell command |
 | `` `pytest -q` `` | shell command: input on stdin, stdout is the output, exit 0 means pass |
 | `py:tools.py:fn` | Python function: `str -> str`, or `-> bool` to act as a check |
 | `"text {}"` | literal text |
@@ -47,7 +48,7 @@ Prompts and text can use these templates: `{}` (the input), `{task}` (the pipeli
 
 An agent with a prompt gets `prompt` followed by the input in `<input>` tags. If the prompt contains `{}`, the input goes there instead. An agent with no prompt is given the input as its prompt.
 
-Precedence, loosest first: `|`, then `&`, then `? :`, then the postfixes `? * ** !`. So `a | b & c | d` is `a | (b & c) | d`. A branch's then-part extends to the `:`, and its else-part is a single step. Use parentheses for anything longer. In a shell, wrap the expression in single quotes and use double quotes inside it.
+Precedence, loosest first: `|`, then `&`, then `? :`, then the postfixes `? * ** ! !!`. So `a | b & c | d` is `a | (b & c) | d`. A branch's then-part extends to the `:`, and its else-part is a single step. Use parentheses for anything longer. In a shell, wrap the expression in single quotes and use double quotes inside it.
 
 ### Checks, verdicts and feedback
 
@@ -68,6 +69,20 @@ FAILED test_parse.py::test_empty - IndexError ...
 ```
 
 `|` stops at the first failure, so in `(fix | test? | review?)*` a test failure skips the review. The fixer's next round then receives its own last output plus the test failures.
+
+### Permissions: nothing, `!`, `!!`
+
+Nobody is there to approve a prompt in a headless run, so Claude Code refuses anything it would normally ask about.
+
+| You write | Claude can |
+|---|---|
+| `claude` | read, search, and run the commands your own Claude settings already allow |
+| `claude!` | also edit files. It still can't run most commands, such as `python3 script.py` |
+| `claude!!` | also run any shell command (`--allowedTools Bash`). Deny rules in your settings still apply |
+
+When Claude is refused something, pipette says so on stderr, in `pipette log`, and in the `denied` field of `--json`. The step still counts as passed, because the agent did answer, so check `denied` before trusting an answer that depended on running something.
+
+To allow only some commands, define an agent in the config (see `analyst` below). For Codex, `!!` is the same as `!`, since `--full-auto` already runs commands inside Codex's own sandbox. For your own `cmd` agents, `!!` adds `run_args`, or `write_args` if there are none.
 
 ### Parallel editing agents
 
@@ -107,6 +122,10 @@ use = "claude:sonnet"
 write = true
 system = "Make the smallest change that fixes the problem."
 
+[agents.analyst]        # can run Python but not other commands, and can't use the edit tools
+use = "claude"
+args = ["--allowedTools", "Bash(python3 *)"]
+
 [agents.qwen]           # any OpenAI-compatible endpoint: llama.cpp, vLLM, LM Studio...
 url = "http://localhost:8080/v1"
 model = "qwen3-coder"
@@ -114,7 +133,8 @@ price = [0.20, 0.60]    # optional: $ per 1M input/output tokens, so --max-cost 
 
 [agents.agy]            # Antigravity CLI; the prompt goes wherever {prompt} appears
 cmd = ["agy", "-p", "{prompt}", "--print-timeout", "15m"]
-write_args = ["--mode", "accept-edits"]   # added when the step has !
+write_args = ["--mode", "accept-edits"]           # added when the step has !
+run_args = ["--dangerously-skip-permissions"]     # added instead when it has !!
 
 [agents.gemini]         # any CLI: the prompt goes on stdin, or wherever {prompt} appears
 cmd = ["gemini", "-p", "{prompt}"]
@@ -126,14 +146,16 @@ retry = true            # treat its failures as transient (see --retries)
 
 ## Runs, budgets, resume
 
-Every run gets a directory in `~/.local/state/pipette/runs/<id>/` holding the canonical pipeline, the input, a journal of every finished step, a ledger of calls and dollars, and the loop log.
+Every run gets a directory in `~/.local/state/pipette/runs/<id>/` holding the canonical pipeline, the input, a journal of every step, a ledger of calls and dollars, and the loop log.
 
 - **Resume.** `pipette resume [RUN]` re-runs the pipeline from the top. Steps already in the journal return their recorded output instantly, so the run fast-forwards to where it stopped and continues. A step that was running when the run stopped is run again, and side effects that already finished are not repeated. After a limit stops a run, `pipette resume --max-calls 200` continues it with a bigger budget.
-- **Background.** `pipette --bg 'EXPR'` checks the pipeline, starts it detached, and prints only the run id. Then `pipette wait RUN` prints its output and exits with its exit code (or 124 if `--timeout` runs out first), and `pipette log -f RUN` shows steps as they finish. `pipette resume --bg` continues a run in the background.
+- **Background.** `pipette --bg 'EXPR'` checks the pipeline, starts it detached, and prints only the run id. Then `pipette wait RUN` prints its output and exits with its exit code (or 124 if `--timeout` runs out first), and `pipette log -f RUN` follows it live. `pipette resume --bg` continues a run in the background.
 - **Stop.** `pipette stop` asks the latest running run to stop before its next step. `--now` also interrupts the current step. Ctrl-C does the same thing. Either way the run can be resumed.
 - **Log.** Each loop iteration's outcome is appended to the run's `log.md`, and `{log}` gives the latest entries to a prompt. `--log RESEARCH.md` points this at a file you choose, so you can keep it across runs, in the repo, where agents can read it too. `pipette log` prints it, and `pipette log --steps` lists every step.
+- **Watching a step.** `pipette log` also shows each step still in progress: how long it has run, how many tool calls it has made and the latest five. `pipette log -f` prints tool calls as they happen, and so does `-v` on the run itself. Only `claude` steps report tool calls; for other agents you see the elapsed time.
 - **Retries.** Rate limits, 5xx errors, overloads and dropped connections are retried after 10s, then 30s (`--retries`, default 2). Every attempt counts against the budget. Errors that would fail the same way again, like a bad request or a missing CLI, are not retried.
-- **Limits.** `--max-calls` (default 50) caps agent calls, `--max-cost` caps dollars, `--timeout` caps wall-clock time, and `--max-iter` caps `*` loops. `pipette -n` shows the worst-case number of calls before you spend anything.
+- **Limits.** `--max-calls` (default 50) caps agent calls, `--max-cost` caps dollars, `--timeout` caps running time (time the machine spends asleep doesn't count), and `--max-iter` caps `*` loops. `pipette -n` shows the worst-case number of calls before you spend anything.
+- **Sleep.** A sleeping laptop pauses the run, and calls in flight may drop and be retried. On macOS, start long runs with `caffeinate -i pipette ...` to prevent idle sleep. With `--bg`, use `caffeinate -i pipette wait RUN`.
 - **Nesting.** Agents may call pipette themselves. A nested pipette charges the calls and dollars it spends to every pipette above it, so an agent cannot get around the top-level budget. Nesting stops at depth 3 (`PIPETTE_MAX_DEPTH`).
 
 Exit codes: `0` passed · `1` a check failed (or a `*` loop ran out of rounds) · `2` bad pipeline or unknown agent · `3` a limit was reached · `4` a step crashed · `130` interrupted or stopped · `124` `pipette wait --timeout` gave up while the run continues.
@@ -149,8 +171,14 @@ Paste this into a `CLAUDE.md` or `AGENTS.md`:
 - Use -n first to check syntax and see the worst-case number of calls. Always pass --max-calls and --max-cost.
 - --json returns {ok, exit, output, error, run, calls, cost_usd, steps}. Exit codes: 0 pass, 1 check failed,
   2 bad pipeline, 3 limit, 4 crash.
+- claude can only read, claude! can also edit files, claude!! can also run commands. Use claude!! if the agent must
+  run scripts or tests itself. A non-empty "denied" in the JSON means it was refused something it tried.
+- Long prompts, or prompts with backticks or quotes: use a quoted heredoc so the shell leaves them alone.
+  As the input: pipette --json claude <<'EOF' ... EOF.  As the whole pipeline: pipette --json -f - <<'EOF' ... EOF
+- Run pipette outside your command sandbox: it writes to ~/.local/state/pipette, and the agent CLIs it starts need
+  the network and their own config directories.
 - Anything that may outlast your shell timeout: RUN=$(pipette --bg '...'), then `pipette wait $RUN --timeout 5m`
-  (exit 124 means still running; wait again) and `pipette log $RUN` to see progress.
+  (exit 124 means still running; wait again) and `pipette log $RUN` to see what it is doing right now.
 ```
 
 ## The three motivating loops

@@ -4,7 +4,8 @@
     ~/.config/pipette/pipes/NAME.pipe      saved pipes                 (./.pipette/pipes/ is searched first)
     ~/.local/state/pipette/runs/ID/        one directory per run:
         meta.json      the canonical expression, input, cwd, limits and status
-        journal.jsonl  every finished step (the resume cache) and every logged loop iteration
+        journal.jsonl  every finished step (the resume cache), every logged loop iteration, and
+                       events saying what unfinished steps are doing
         ledger.json    calls and dollars spent, with the limits (shared with nested pipettes)
         log.md         the loop history that {log} reads, unless --log names another file
         STOP           created by `pipette stop`; loops halt before their next step

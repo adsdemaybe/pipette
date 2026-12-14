@@ -398,3 +398,102 @@ def test_socket_stdin_with_data_is_input(capsys, monkeypatch):
     monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
     assert run(capsys, "`cat`")[:2] == (0, "piped text\n")
     ours.close()
+
+
+# --------------------------------------------------------------------------- what a claude step reports
+
+FAKE_CLAUDE = """#!{python}
+import json, sys, time
+prompt = sys.stdin.read()
+def emit(**ev): print(json.dumps(ev), flush=True)
+def tool(name, **inp): emit(type="assistant", message={{"content": [{{"type": "tool_use", "name": name, "input": inp}}]}})
+emit(type="system", subtype="init")
+tool("Read", file_path="notes.md")
+tool("Bash", command="python3 calc.py")
+if "hang" in prompt: time.sleep(60)
+if "die" in prompt: sys.exit("boom")
+allowed = "Bash" in sys.argv
+denials = [] if allowed else [{{"tool_name": "Bash", "tool_input": {{"command": "python3 calc.py"}}}}] * 2
+emit(type="result", subtype="success", is_error=False, result="ran it" if allowed else "could not run it",
+     total_cost_usd=0.25, permission_denials=denials)
+"""
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    exe = tmp_path / "bin" / "claude"
+    exe.parent.mkdir()
+    exe.write_text(FAKE_CLAUDE.format(python=sys.executable))
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{exe.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_denied_tool_calls_are_reported(capsys, fake_claude):
+    code, out, err = run(capsys, 'claude! "go"')
+    assert (code, out) == (0, "could not run it\n")
+    assert "denied permission for: Bash: python3 calc.py" in err and "`!!`" in err
+    assert "denied Bash: python3 calc.py" in run(capsys, "log")[1]
+    assert json.loads(run(capsys, "wait", "--json")[1])["denied"][0]["calls"] == ["Bash: python3 calc.py"]
+    assert run(capsys, "-q", 'claude "go"')[2] == ""
+
+
+def test_double_bang_lets_claude_run_commands(capsys, fake_claude):
+    code, data = run_json(capsys, 'claude!! "go"')
+    assert code == 0 and data["output"] == "ran it" and data["denied"] == [] and data["cost_usd"] == 0.25
+
+
+def test_run_args_for_cmd_agents(capsys):
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text(
+        '[agents.show]\ncmd = ["echo", "base"]\nwrite_args = ["edit"]\nrun_args = ["run"]\n'
+        '[agents.old]\ncmd = ["echo", "base"]\nwrite_args = ["edit"]\n')
+    for expr, want in (("show", "base"), ("show!", "base edit"), ("show!!", "base run"), ("old!!", "base edit")):
+        assert run(capsys, expr, "x")[:2] == (0, want + "\n")
+
+
+def test_verbose_shows_tool_calls(capsys, fake_claude):
+    assert "· claude Read: notes.md" in run(capsys, "-v", 'claude "go"')[2]
+
+
+def test_claude_without_a_result_fails_and_shows_in_log(capsys, fake_claude):
+    code, data = run_json(capsys, "--retries", "0", 'claude "die"')
+    assert code == 4 and "boom" in data["error"]
+    assert "failed: claude exited 1 without a result: boom" in run(capsys, "log")[1]
+
+
+def test_timeout_kills_a_streaming_step(capsys, fake_claude):
+    import time
+
+    t0 = time.time()
+    code, data = run_json(capsys, "--timeout", "1", 'claude "hang"')
+    assert code == 3 and "time limit" in data["error"] and time.time() - t0 < 10
+
+
+def test_log_shows_what_a_running_step_is_doing(capsys, fake_claude):
+    import time
+
+    run_id = run(capsys, "-q", "--bg", 'claude "hang"')[1].strip()
+    for _ in range(100):
+        out = run(capsys, "log", run_id)[1]
+        if "2 tool calls" in out:
+            break
+        time.sleep(0.1)
+    assert "running for" in out and "· Read: notes.md" in out and "· Bash: python3 calc.py" in out
+    run(capsys, "stop", "--now", run_id)
+    assert run(capsys, "wait", run_id)[0] == 130
+
+
+# --------------------------------------------------------------------------- calling from scripts and sandboxes
+
+
+def test_pipeline_from_stdin(capsys):
+    code, out, _ = run(capsys, "-f", "-", "in", stdin='"it\'s `code`: {}" | `cat`')
+    assert (code, out) == (0, "it's `code`: in\n")
+    assert run(capsys, "-f", "-", "-", stdin='"x"')[0] == 2
+
+
+def test_unwritable_state_dir_is_explained(capsys, tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("PIPETTE_HOME", str(tmp_path / "file"))
+    code, data = run_json(capsys, '"x"')
+    assert code == 4 and "PIPETTE_HOME" in data["error"]

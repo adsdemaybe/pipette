@@ -19,7 +19,7 @@ from typing import Optional
 
 from . import __version__, agents, lang, store
 from .agents import AgentError, Spec, UnknownAgent
-from .engine import Engine, Interrupted, Progress, StepError, Stopped
+from .engine import Engine, Interrupted, Progress, StepError, Stopped, denial_line
 from .lang import Agent, PipeSyntaxError
 from .store import Budget, Ledger, LimitExceeded, Run
 from .worktree import GitError, Worktrees, needs_worktrees
@@ -29,12 +29,14 @@ HELP = """\
 pipette: compose AI agents, models and shell commands in one line. Text in, text out.
 
 usage: pipette [options] 'EXPR' [INPUT]     INPUT (or piped stdin) is the input; the result goes to stdout
-       pipette [options] -f FILE.pipe [INPUT]
+       pipette [options] -f FILE.pipe [INPUT]        (-f - reads the pipeline from stdin, e.g. a heredoc)
        pipette save NAME 'EXPR' | ls | runs | log [-f] [RUN] | wait [RUN] | resume [RUN] | stop [RUN]
 
 steps
   claude "prompt"       an agent: claude, claude:opus, codex, codex:MODEL, ollama:MODEL, openai:MODEL, mock
-  codex! "fix it"       ! lets an agent edit files (claude: acceptEdits, codex: --full-auto)
+  claude! "fix it"      ! lets an agent edit files (claude: acceptEdits, codex: --full-auto)
+  claude!! "run it"     !! lets it edit files and run any shell command (claude: also allows Bash).
+                        Without it, claude can only run commands your own settings allow.
   `pytest -q`           shell command: input on stdin, stdout is the output, exit 0 passes
   py:file.py:fn         Python function: str -> str, or -> bool to act as a check
   "text {}"             literal text
@@ -62,11 +64,12 @@ options
   --json            print {"ok","exit","output","run","calls","cost_usd","steps",...} instead of text
   --mock            swap every model for a free stand-in
   --max-calls N     agent calls allowed (default 50)     --max-cost USD   dollars allowed (claude reports cost)
-  --max-iter N      cap for * loops (default 10)         --timeout 30m    wall-clock limit
+  --max-iter N      cap for * loops (default 10)         --timeout 30m    running-time limit
   -j N              agent calls at once (default 4)      --log FILE       history file behind {log}
   --retries N       retries for rate limits, 5xx and dropped connections (default 2; waits 10s, 30s, ...)
-  -q, -v            no progress / more progress on stderr
+  -q, -v            no progress / progress with every tool call claude makes, on stderr
 
+`pipette log` shows what a running step is doing; `log -f` follows it live.
 exit: 0 passed · 1 a check failed · 2 bad pipeline · 3 limit reached · 4 a step crashed · 130 interrupted
 Every run is journaled; `pipette resume` replays finished steps and carries on. Nested pipettes
 (an agent that calls pipette) share the caller's budget, and nesting stops at depth 3.
@@ -212,7 +215,7 @@ def show_plan(p: Prepared, cfg: store.Config, lim: dict, as_json: bool) -> int:
 
     def detail(a: Agent) -> str:
         try:
-            return agents.describe(agents.resolve(a.name, cfg.agents), a.write)
+            return agents.describe(agents.resolve(a.name, cfg.agents), a.write, a.run)
         except UnknownAgent as e:
             return f"! {e}"
 
@@ -279,8 +282,8 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
         p.ast, task=task, run=run, budget=budget, specs=p.specs, log_path=Path(meta["log_path"]),
         max_iter=lim["max_iter"], parallel=lim["parallel"],
         retries=lim["retries"], retry_delay=float(os.environ.get("PIPETTE_RETRY_DELAY", "10")), worktrees=trees,
-        deadline=time.time() + lim["timeout"] if lim["timeout"] else None,
-        progress=Progress(show), env=env, cache=cache, logged=logged,
+        deadline=time.monotonic() + lim["timeout"] if lim["timeout"] else None,
+        progress=Progress(show, args.verbose, args.quiet), env=env, cache=cache, logged=logged,
     )
 
     def on_signal(signum, frame):
@@ -319,7 +322,7 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
         print(json.dumps({
             "ok": code == 0, "exit": code, "status": status, "output": result.text if result else None,
             "error": error, "run": run.id, "calls": totals["calls"], "cost_usd": round(totals["cost"], 6),
-            "elapsed_s": round(elapsed, 2), "log": meta["log_path"], "steps": engine.steps,
+            "elapsed_s": round(elapsed, 2), "log": meta["log_path"], "denied": denials(engine.steps), "steps": engine.steps,
         }, indent=2, ensure_ascii=False))
     elif result is not None and result.text:
         sys.stdout.write(result.text if result.text.endswith("\n") else result.text + "\n")
@@ -333,6 +336,11 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
         money = f" · ${totals['cost']:.4f}" if totals["cost"] else ""
         err(f"{status} · {totals['calls']} calls{money} · {elapsed:.1f}s · run {run.id}")
     return code
+
+
+def denials(steps: list) -> list:
+    """Steps whose agent was refused permission for something, with the calls it was refused."""
+    return [{"step": s["label"], "iter": s.get("iter", ""), "calls": s["denied"]} for s in steps if s.get("denied")]
 
 
 def spawn_background(run: Run, args) -> int:
@@ -376,7 +384,7 @@ def cmd_run(argv: list) -> int:
 
     if args.file:
         try:
-            src = Path(args.file).read_text()
+            src = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
         except OSError as e:
             err(str(e))
             return 2
@@ -384,6 +392,11 @@ def cmd_run(argv: list) -> int:
             err("with -f, give at most one INPUT argument")
             return 2
         args.input = args.expr
+        if args.file == "-":  # stdin held the pipeline, so it can't hold the input too
+            if args.input == "-":
+                err("-f - reads the pipeline from stdin, so INPUT can't be - as well")
+                return 2
+            args.input = args.input or ""
     else:
         src = args.expr
     if not src:
@@ -419,12 +432,16 @@ def cmd_run(argv: list) -> int:
     git_base = worktree.head(cwd) if p.worktrees else None
     if git_base and worktree.dirty(cwd) and not args.quiet:
         err("note: uncommitted changes are not in the agents' worktrees; they start from HEAD")
-    run = Run.create({
-        "expr": p.canon, "source": src, "task": task, "cwd": str(cwd), "mock": args.mock, "log_path": log_path,
-        "git_base": git_base,
-        "limits": {k: lim[k] for k in RUN_LIMITS},
-    })
-    Ledger.create(run.ledger_path, lim["max_calls"], lim["max_cost"])
+    try:
+        run = Run.create({
+            "expr": p.canon, "source": src, "task": task, "cwd": str(cwd), "mock": args.mock, "log_path": log_path,
+            "git_base": git_base,
+            "limits": {k: lim[k] for k in RUN_LIMITS},
+        })
+        Ledger.create(run.ledger_path, lim["max_calls"], lim["max_cost"])
+    except OSError as e:
+        return refuse(f"cannot write run state in {store.runs_dir()}: {e.strerror}. In a sandbox, allow that "
+                      "directory, or set PIPETTE_HOME to one you can write to", 4)
     if args.bg:
         return spawn_background(run, args)
     return execute(run, p, task, lim, args)
@@ -575,8 +592,11 @@ def cmd_wait(argv: list) -> int:
         led = Ledger(run.ledger_path).read()
         print(json.dumps({"ok": code == 0, "exit": code, "status": status, "output": output, "error": error,
                           "run": run.id, "calls": led.get("calls", 0), "cost_usd": led.get("cost", 0.0),
-                          "log": meta.get("log_path")}, indent=2, ensure_ascii=False))
+                          "log": meta.get("log_path"), "denied": denials(finished(run.journal()))},
+                         indent=2, ensure_ascii=False))
     else:
+        for d in denials(finished(run.journal())):
+            err(denial_line(d["step"], d["calls"]))
         if output:
             sys.stdout.write(output if output.endswith("\n") else output + "\n")
         if error:
@@ -584,17 +604,65 @@ def cmd_wait(argv: list) -> int:
     return code
 
 
+def finished(journal: list) -> list:
+    return [r for r in journal if "key" in r]
+
+
+def unfinished(journal: list) -> list:
+    """Steps that started and neither finished nor failed, each with the tool calls it has made so far."""
+    live: dict = {}
+    for r in journal:
+        kind = r.get("event")
+        if kind == "start":
+            live[r["step"]] = {"label": r["label"], "iter": r["iter"], "at": r["at"], "acts": []}
+        elif kind == "act" and r["step"] in live:
+            live[r["step"]]["acts"].append(r["text"])
+        elif kind == "fail":
+            live.pop(r["step"], None)
+        elif "key" in r:
+            live.pop(r["key"], None)
+    return list(live.values())
+
+
+def live_lines(s: dict, running: bool, n: int = 5) -> list:
+    """A step in progress: how long, how many tool calls, and the latest few."""
+    where = f"[{s['iter']}] " if s.get("iter") else ""
+    state = f"running for {_age(s['at'])}" if running else "unfinished"
+    acts = s["acts"]
+    count = f", {len(acts)} tool call{'s' * (len(acts) != 1)}" if acts else ""
+    return [f"  ▸ {where}{s['label']}  {state}{count}"] + [f"      · {lang.short(a, 110)}" for a in acts[-n:]]
+
+
+def event_line(r: dict) -> Optional[str]:
+    """How a journal record reads in `pipette log`, or None if it doesn't show there."""
+    where = f"[{r['iter']}] " if r.get("iter") else ""
+    if "key" in r:
+        return step_line(r)
+    if "logged" in r:
+        return f"  · iteration {r['logged'].split('@', 1)[1]} done"
+    if r.get("event") == "start":
+        return f"  ▸ {where}{r['label']}"
+    if r.get("event") == "act":
+        return f"      · {lang.short(r['text'], 110)}"
+    if r.get("event") == "fail":
+        return f"  ✗ {where}{r['label']}  failed: {lang.short(r['text'], 160)}"
+    return None
+
+
 def step_line(s: dict) -> str:
     mark = "✓" if s["ok"] else "✗"
     money = f" ${s['cost']:.4f}" if s.get("cost") else ""
     where = f"[{s['iter']}] " if s.get("iter") else ""
-    return f"  {mark} {where}{s['label']}  {s['dur']}s{money}  → {lang.short(s['text'], 80)}"
+    line = f"  {mark} {where}{s['label']}  {s['dur']}s{money}  → {lang.short(s['text'], 80)}"
+    for d in s.get("denied", []):
+        line += f"\n      ⚠ denied {lang.short(d, 100)}"
+    return line
 
 
 def follow(run: Run) -> int:
     """Print journal entries as they arrive until the run finishes."""
     meta = run.meta()
-    print(f"run {run.id} · {meta.get('source') or meta.get('expr')}", flush=True)
+    print(f"run {run.id} · {lang.short(meta.get('source') or meta.get('expr'), 200)}", flush=True)
     with open(run.journal_path, "rb") as f:
         while True:
             line = f.readline()
@@ -603,10 +671,9 @@ def follow(run: Run) -> int:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if "key" in rec:
-                    print(step_line(rec), flush=True)
-                elif "logged" in rec:
-                    print(f"  · iteration {rec['logged'].split('@', 1)[1]} done", flush=True)
+                text = event_line(rec)
+                if text:
+                    print(text, flush=True)
                 continue
             if line:
                 f.seek(-len(line), 1)  # half-written line: read it again once it's complete
@@ -622,8 +689,8 @@ def follow(run: Run) -> int:
 def cmd_log(argv: list) -> int:
     ap = argparse.ArgumentParser(prog="pipette log", description="Show a run's loop history, or its steps.")
     ap.add_argument("run", nargs="?")
-    ap.add_argument("-s", "--steps", action="store_true", help="list every journaled step instead")
-    ap.add_argument("-f", "--follow", action="store_true", help="print steps as they finish, until the run ends")
+    ap.add_argument("-s", "--steps", action="store_true", help="list every step instead")
+    ap.add_argument("-f", "--follow", action="store_true", help="print steps and tool calls as they happen, until the run ends")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
@@ -633,20 +700,23 @@ def cmd_log(argv: list) -> int:
         return 2
     if args.follow:
         return follow(run)
-    meta = run.meta()
-    steps = [r for r in run.journal() if "key" in r]
+    meta, status = run_state(run)
+    journal = run.journal()
+    live = unfinished(journal)
     if args.json:
-        print(json.dumps({"run": run.id, "meta": meta, "steps": steps}, indent=2, ensure_ascii=False))
+        print(json.dumps({"run": run.id, "status": status, "meta": meta, "steps": finished(journal), "unfinished": live},
+                         indent=2, ensure_ascii=False))
         return 0
-    if not args.steps:
-        log = Path(meta["log_path"])
-        if log.is_file() and log.read_text().strip():
-            print(log.read_text().rstrip())
-            return 0
-        print(f"(no loop history in {log}; showing steps)")
-    print(f"run {run.id} · {meta.get('status')} · {meta.get('source') or meta.get('expr')}")
-    for s in steps:
-        print(step_line(s))
+    log = Path(meta["log_path"])
+    if not args.steps and log.is_file() and log.read_text().strip():
+        print(log.read_text().rstrip())
+    else:
+        print(f"run {run.id} · {status} · {lang.short(meta.get('source') or meta.get('expr'), 200)}")
+        for r in journal:
+            if "key" in r or r.get("event") == "fail":
+                print(event_line(r))
+    for s in live:
+        print("\n".join(live_lines(s, status == "running")))
     return 0
 
 

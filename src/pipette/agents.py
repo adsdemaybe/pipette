@@ -1,7 +1,7 @@
 """Agent adapters. Every agent is text in, text out; adapters differ in how they are called.
 
 Built in:
-    claude[:MODEL]     Claude Code headless: claude -p --output-format json (reports cost)
+    claude[:MODEL]     Claude Code headless: claude -p (reports cost and what it is doing)
     codex[:MODEL]      Codex CLI: codex exec
     ollama:MODEL       any model served by Ollama (OpenAI-compatible endpoint on OLLAMA_HOST)
     openai:MODEL       an OpenAI-compatible endpoint: OPENAI_BASE_URL, OPENAI_API_KEY
@@ -79,8 +79,10 @@ class Spec:
     target: Optional[str] = None
     system: Optional[str] = None
     write: bool = False
+    run: bool = False
     args: list = field(default_factory=list)
-    write_args: list = field(default_factory=list)
+    write_args: list = field(default_factory=list)  # cmd agents: added for !
+    run_args: list = field(default_factory=list)  # cmd agents: added for !! (default: write_args)
     timeout: Optional[float] = None
     retry: bool = False  # cmd agents: treat every failure as transient
     price: Optional[tuple] = None  # http agents: ($ per 1M input tokens, $ per 1M output tokens)
@@ -125,10 +127,14 @@ def resolve(name: str, cfg_agents: dict, _seen: tuple = ()) -> Spec:
             spec.system = c["system"]
         if "write" in c:
             spec.write = bool(c["write"])
+        if "run" in c:
+            spec.run = bool(c["run"])
         if "args" in c:
             spec.args = list(spec.args) + list(c["args"])
         if "write_args" in c:
             spec.write_args = list(c["write_args"])
+        if "run_args" in c:
+            spec.run_args = list(c["run_args"])
         if "timeout" in c:
             spec.timeout = float(c["timeout"])
         if "retry" in c:
@@ -176,19 +182,32 @@ def check_available(spec: Spec) -> Optional[str]:
     return None
 
 
-def describe(spec: Spec, write: bool) -> str:
-    """What will actually run, for `pipette -n`."""
-    w = write or spec.write
+def permission_args(spec: Spec, write: bool, run: bool) -> list:
+    """The flags that turn `!` (edit files) and `!!` (edit files and run commands) into permissions."""
+    run = run or spec.run
+    write = write or spec.write or run
     if spec.kind == "claude":
-        s = "claude -p --output-format json"
-        s += f" --model {spec.model}" if spec.model else ""
-        s += " --permission-mode acceptEdits" if w else ""
+        # Headless Claude Code denies whatever would prompt, and acceptEdits still prompts for most commands.
+        return (["--permission-mode", "acceptEdits"] if write else []) + (["--allowedTools", "Bash"] if run else [])
+    if spec.kind == "codex":  # --full-auto already runs commands, inside codex's own sandbox
+        return ["--full-auto"] if write else []
+    if spec.kind == "cmd":
+        return (run and spec.run_args) or (spec.write_args if write else [])
+    return []
+
+
+def describe(spec: Spec, write: bool, run: bool = False) -> str:
+    """What will actually run, for `pipette -n`."""
+    perms = permission_args(spec, write, run)
+    flags = " " + shlex.join(perms) if perms else ""
+    if spec.kind == "claude":
+        s = "claude -p" + (f" --model {spec.model}" if spec.model else "") + flags
     elif spec.kind == "codex":
-        s = "codex exec" + (f" -m {spec.model}" if spec.model else "") + (" --full-auto" if w else "") + " -"
+        s = "codex exec" + (f" -m {spec.model}" if spec.model else "") + flags + " -"
     elif spec.kind == "http":
         s = f"POST {spec.url}/chat/completions  model={spec.model}"
     elif spec.kind == "cmd":
-        s = shlex.join(spec.argv + (spec.write_args if w else []))
+        s = shlex.join(spec.argv) + flags
     elif spec.kind == "py":
         s = f"python {spec.target}  (free)"
     else:
@@ -200,7 +219,7 @@ def describe(spec: Spec, write: bool) -> str:
 
 # --------------------------------------------------------------------------- calling
 
-Runner = Callable[..., tuple]  # (argv, stdin, timeout=None) -> (returncode, stdout, stderr)
+Runner = Callable[..., tuple]  # (argv, stdin, on_line=None) -> (returncode, stdout, stderr)
 
 
 def _tail(s: str, n: int = 1500) -> str:
@@ -208,42 +227,71 @@ def _tail(s: str, n: int = 1500) -> str:
     return s if len(s) <= n else "…" + s[-n:]
 
 
-def call(spec: Spec, prompt: str, *, write: bool, run: Runner, remaining_cost: Optional[float] = None,
-         timeout: Optional[float] = None) -> Out:
-    w = write or spec.write
+def call(spec: Spec, prompt: str, *, perms: list, run: Runner, remaining_cost: Optional[float] = None,
+         timeout: Optional[float] = None, note: Callable = lambda activity: None) -> Out:
+    """Call an agent. `perms` are its permission_args; `note` hears what it is doing, if it says."""
     if spec.system and spec.kind not in ("claude", "http"):
         prompt = f"{spec.system}\n\n{prompt}"
     if spec.kind == "claude":
-        return _claude(spec, prompt, w, run, remaining_cost)
+        return _claude(spec, prompt, perms, run, remaining_cost, note)
     if spec.kind == "codex":
-        return _codex(spec, prompt, w, run)
+        return _codex(spec, prompt, perms, run)
     if spec.kind == "http":
         return _http(spec, prompt, spec.timeout or timeout)
     if spec.kind == "cmd":
-        return _cmd(spec, prompt, w, run)
+        return _cmd(spec, prompt, perms, run)
     if spec.kind == "mock":
         return _mock(spec, prompt)
     raise AgentError(f"{spec.name}: cannot be called as a model")
 
 
-def _claude(spec: Spec, prompt: str, write: bool, run: Runner, remaining_cost: Optional[float]) -> Out:
-    argv = ["claude", "-p", "--output-format", "json", "--no-session-persistence"]
+# The input field that best says what a tool call is about, most telling first.
+TOOL_SUBJECT = ("command", "file_path", "notebook_path", "pattern", "url", "query", "description", "skill", "path")
+
+
+def tool_label(name: str, inp) -> str:
+    """One line for a tool call: `Bash: python3 calc.py`, `Edit: src/app.py`."""
+    inp = inp if isinstance(inp, dict) else {}
+    subject = next((str(inp[k]) for k in TOOL_SUBJECT if inp.get(k)), "")
+    cwd = os.getcwd() + os.sep
+    subject = " ".join(subject.removeprefix(cwd).split())
+    if len(subject) > 160:
+        subject = subject[:159] + "…"
+    return f"{name}: {subject}" if subject else name
+
+
+def _claude(spec: Spec, prompt: str, perms: list, run: Runner, remaining_cost: Optional[float], note: Callable) -> Out:
+    # stream-json (which needs --verbose) is one JSON event per line; the last is the result
+    argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
     if spec.model:
         argv += ["--model", spec.model]
-    if write:
-        argv += ["--permission-mode", "acceptEdits"]
+    argv += perms
     if remaining_cost is not None:
         argv += ["--max-budget-usd", f"{max(remaining_cost, 0.01):.2f}"]
     if spec.system:
         argv += ["--append-system-prompt", spec.system]
     argv += spec.args
-    rc, out, err = run(argv, prompt)
-    try:
-        d = json.loads(out)
-    except ValueError:
-        if rc != 0:  # no JSON at all: the CLI died or never reached the API
-            raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}", transient=True) from None
-        return Out(out.strip())
+    results, plain = [], []
+
+    def on_line(line: str):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            ev = None
+        if not isinstance(ev, dict):
+            plain.append(line)
+        elif ev.get("type") == "result":
+            results.append(ev)
+        elif ev.get("type") == "assistant":
+            for block in (ev.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    note(tool_label(block.get("name", "tool"), block.get("input")))
+
+    rc, _, err = run(argv, prompt, on_line=on_line)
+    if not results:  # the CLI died or never reached the API
+        why = _tail(err or "".join(plain)) or "no result"
+        raise AgentError(f"{spec.name} exited {rc} without a result: {why}", transient=True)
+    d = results[-1]
     cost = float(d.get("total_cost_usd") or 0)
     if d.get("is_error") or d.get("subtype", "success") != "success":
         why = str(d.get("result") or d.get("subtype") or "error")
@@ -252,19 +300,28 @@ def _claude(spec: Spec, prompt: str, write: bool, run: Runner, remaining_cost: O
         status = d.get("api_error_status")
         transient = (isinstance(status, int) and (status in TRANSIENT_HTTP or status >= 500)) or looks_transient(why)
         raise AgentError(f"{spec.name}: {_tail(why)}", transient=transient)
-    return Out(str(d.get("result", "")), cost, {"session": d.get("session_id"), "turns": d.get("num_turns")})
+    denied = [tool_label(x.get("tool_name", "tool"), x.get("tool_input")) for x in d.get("permission_denials") or []]
+    return Out(str(d.get("result", "")), cost, {"denied": list(dict.fromkeys(denied))})
 
 
-def _codex(spec: Spec, prompt: str, write: bool, run: Runner) -> Out:
+def denial_hint(denied: list, write: bool, run: bool) -> str:
+    """Which marker would have allowed these calls, if one would."""
+    tools = {d.split(":", 1)[0] for d in denied}
+    if "Bash" in tools and not run:
+        return "`!!` after the agent's name lets it run commands"
+    if tools & {"Edit", "Write", "NotebookEdit"} and not write:
+        return "`!` after the agent's name lets it edit files"
+    return ""
+
+
+def _codex(spec: Spec, prompt: str, perms: list, run: Runner) -> Out:
     fd, last = tempfile.mkstemp(prefix="pipette-codex-", suffix=".txt")
     os.close(fd)
     try:
         argv = ["codex", "exec", "--skip-git-repo-check", "--output-last-message", last]
         if spec.model:
             argv += ["-m", spec.model]
-        if write:
-            argv += ["--full-auto"]
-        argv += spec.args + ["-"]
+        argv += perms + spec.args + ["-"]
         rc, out, err = run(argv, prompt)
         if rc != 0:
             raise AgentError(f"{spec.name} exited {rc}: {_tail(err or out)}", transient=looks_transient(err + out))
@@ -307,8 +364,8 @@ def _http(spec: Spec, prompt: str, timeout: Optional[float]) -> Out:
     return Out(THINK_RE.sub("", text), cost, {"usage": usage})
 
 
-def _cmd(spec: Spec, prompt: str, write: bool, run: Runner) -> Out:
-    argv = spec.argv + (spec.write_args if write else []) + spec.args
+def _cmd(spec: Spec, prompt: str, perms: list, run: Runner) -> Out:
+    argv = spec.argv + perms + spec.args
     if any("{prompt}" in a for a in argv):
         argv, stdin = [a.replace("{prompt}", prompt) for a in argv], ""
     else:
