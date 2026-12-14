@@ -4,7 +4,8 @@
     ~/.config/pipette/pipes/NAME.pipe      saved pipes                 (./.pipette/pipes/ is searched first)
     ~/.local/state/pipette/runs/ID/        one directory per run:
         meta.json      the canonical expression, input, cwd, limits and status
-        journal.jsonl  every finished step (the resume cache) and every logged loop iteration
+        journal.jsonl  every finished step (the resume cache), every logged loop iteration, and
+                       events saying what unfinished steps are doing
         ledger.json    calls and dollars spent, with the limits (shared with nested pipettes)
         log.md         the loop history that {log} reads, unless --log names another file
         STOP           created by `pipette stop`; loops halt before their next step
@@ -143,7 +144,9 @@ class Ledger:
 
     def read(self) -> dict:
         try:
-            return json.loads(self.path.read_text())
+            with open(self.path) as f:
+                fcntl.flock(f, fcntl.LOCK_SH)  # a writer truncates first; never read it half-written
+                return json.load(f)
         except (OSError, ValueError):
             return {"calls": 0, "cost": 0.0, "max_calls": None, "max_cost": None}
 
@@ -218,7 +221,7 @@ class Run:
         meta = {"id": run.id, "started": time.time(), "status": "running", **meta}
         if not meta.get("log_path"):
             meta["log_path"] = str(run.dir / "log.md")
-        run.meta_path.write_text(json.dumps(meta, indent=2))
+        run._write_meta(meta)
         run.journal_path.touch()
         return run
 
@@ -245,11 +248,34 @@ class Run:
     def meta(self) -> dict:
         return json.loads(self.meta_path.read_text())
 
-    def update(self, **kw):
+    def _write_meta(self, m: dict):
+        """Replace meta.json in one step: `pipette wait` and `log` read it while the run writes it."""
+        tmp = self.dir / "meta.json.tmp"
+        tmp.write_text(json.dumps(m, indent=2))
+        os.replace(tmp, self.meta_path)
+
+    @contextmanager
+    def _editing_meta(self):
+        """Read, change and write meta.json while no other thread or process can."""
         with self._lock:
-            m = self.meta()
+            fd = os.open(self.dir, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                m = self.meta()
+                yield m
+                self._write_meta(m)
+            finally:
+                os.close(fd)
+
+    def update(self, **kw):
+        with self._editing_meta() as m:
             m.update(kw)
-            self.meta_path.write_text(json.dumps(m, indent=2))
+
+    def launched(self, pid: int):
+        """Record a background worker's pid, unless it has already recorded it or finished."""
+        with self._editing_meta() as m:
+            if m.get("status") == "running" and not m.get("pid"):
+                m["pid"] = pid
 
     def append(self, rec: dict):
         line = json.dumps(rec, ensure_ascii=False)

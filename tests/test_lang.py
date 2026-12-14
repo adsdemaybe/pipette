@@ -45,6 +45,16 @@ def test_prompt_and_write_modifiers():
     assert [x.prompt for x in n.items] == ["shared", "own"]
     n = parse("(a & b)!")
     assert all(x.write for x in n.items)
+    assert not any(x.run for x in n.items)
+
+
+def test_double_bang_also_grants_commands():
+    n = parse('claude!! "go"')
+    assert n.write and n.run and unparse(n) == 'claude!! "go"'
+    n = parse("(claude! & codex)!")  # a group's ! does not add up with an agent's own
+    assert [(x.write, x.run) for x in n.items] == [(True, False)] * 2
+    n = parse("(claude! & codex)!!")
+    assert unparse(n) == "claude!! & codex!!"
 
 
 def test_tokens():
@@ -92,7 +102,7 @@ def test_unparse_round_trips(src):
     ("a && b", "no &&"),
     ("a || b", "no ||"),
     ('claude "oops', "unterminated string"),
-    ("`echo hi`!", "only applies to agents"),
+    ("`echo hi`!", "only apply to agents"),
     ("(a | b", "expected ')'"),
     ("a |", "ends early"),
     ("a > out.txt", "use `...`"),

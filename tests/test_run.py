@@ -209,7 +209,7 @@ def test_dry_run_counts_real_calls_under_mock(capsys):
     assert code == 0 and "at most 6" in out
 
 
-def test_examples_parse(capsys):
+def test_examples_parse(capsys, repo):  # compete.pipe needs a git repo
     root = Path(__file__).resolve().parents[1] / "examples"
     for f in root.glob("*.pipe"):
         assert run(capsys, "-n", "--mock", "-f", str(f))[0] == 0, f
@@ -220,3 +220,310 @@ def test_json_errors_are_json(capsys):
     assert code == 2 and data["ok"] is False and "no &&" in data["error"]
     code, data = run_json(capsys, "nosuchagent")
     assert code == 2 and "unknown agent" in data["error"]
+
+
+# --------------------------------------------------------------------------- HTTP agents and retries
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    """An OpenAI-compatible server. Queue HTTP statuses in `.fail`; it answers "echo: <prompt>"."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            server.requests.append(body)
+            if server.fail:
+                self.send_response(server.fail.pop(0))
+                self.end_headers()
+                self.wfile.write(b'{"error": "nope"}')
+                return
+            prompt = body["messages"][-1]["content"]
+            reply = {"choices": [{"message": {"content": f"<think>hmm</think>echo: {prompt}"}}],
+                     "usage": {"prompt_tokens": 1000, "completion_tokens": 500}}
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.requests, server.fail = [], []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Path(".pipette").mkdir(exist_ok=True)
+    Path(".pipette/config.toml").write_text(
+        f'[agents.local]\nurl = "http://127.0.0.1:{server.server_port}/v1"\nmodel = "tiny"\nprice = [2.0, 10.0]\n'
+        '[agents.flaky]\ncmd = ["sh", "-c", "if [ -f tried ]; then cat; else touch tried; exit 1; fi"]\nretry = true\n'
+    )
+    monkeypatch.setenv("PIPETTE_RETRY_DELAY", "0.01")
+    yield server
+    server.shutdown()
+
+
+def test_http_agent_strips_thinking_and_prices_tokens(capsys, fake_llm):
+    code, data = run_json(capsys, 'local "say hi"')
+    assert code == 0 and data["output"] == "echo: say hi"
+    assert fake_llm.requests[0]["model"] == "tiny"
+    assert data["cost_usd"] == pytest.approx((1000 * 2.0 + 500 * 10.0) / 1e6)
+
+
+def test_transient_errors_are_retried(capsys, fake_llm):
+    fake_llm.fail = [503, 429]
+    code, data = run_json(capsys, 'local "hi"')
+    assert code == 0 and data["output"] == "echo: hi"
+    assert data["calls"] == 3  # every attempt is charged
+
+
+def test_retries_give_up_and_permanent_errors_do_not_retry(capsys, fake_llm):
+    fake_llm.fail = [503, 503, 503]
+    code, data = run_json(capsys, "--retries", "1", 'local "hi"')
+    assert code == 4 and "HTTP 503" in data["error"] and data["calls"] == 2
+    fake_llm.fail = [400]
+    code, data = run_json(capsys, 'local "hi"')
+    assert code == 4 and data["calls"] == 1
+
+
+def test_cmd_agent_marked_retry(capsys, fake_llm):
+    code, data = run_json(capsys, 'flaky "x"')
+    assert code == 0 and data["output"] == "x" and data["calls"] == 2
+
+
+# --------------------------------------------------------------------------- background runs
+
+
+def test_background_run_then_wait(capsys):
+    code, data = run_json(capsys, "--bg", '"hi" | `tr a-z A-Z`')
+    assert code == 0 and data["status"] == "running"
+    code, out, _ = run(capsys, "wait", data["run"])
+    assert (code, out) == (0, "HI\n")
+
+
+def test_background_stop_wait_and_follow(capsys):
+    code, out, _ = run(capsys, "-q", "--bg", '(`sleep 0.2; echo tick {i}`)**')
+    run_id = out.strip()
+    code, out, err = run(capsys, "wait", run_id, "--timeout", "0.5")
+    assert code == 124 and "still running" in err
+    assert run(capsys, "stop", run_id)[0] == 0
+    code, out, _ = run(capsys, "wait", run_id)
+    assert code == 130
+    code, out, _ = run(capsys, "log", "-f", run_id)
+    assert code == 0 and "tick 1" in out and "iteration 1 done" in out and out.rstrip().endswith("stopped by `pipette stop`")
+
+
+def test_background_resume(capsys):
+    code, _, _ = run(capsys, "--max-calls", "1", '(echo "ping {i}")**')
+    assert code == 3
+    code, out, _ = run(capsys, "resume", "-q", "--bg", "--max-calls", "3")
+    assert code == 0
+    assert run(capsys, "wait", out.strip())[0] == 3
+    assert json.loads(Run.find().ledger_path.read_text())["calls"] == 3
+
+
+# --------------------------------------------------------------------------- worktrees for parallel editors
+
+import subprocess
+
+
+@pytest.fixture
+def repo(monkeypatch):
+    for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                 "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}.items():
+        monkeypatch.setenv(k, v)
+    g = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+    g("init", "-q", "-b", "main")
+    Path("README").write_text("hi\n")
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text(
+        '[agents.writer]\ncmd = ["sh", "-c", "echo \\"$(cat)\\" > \\"$(basename $PWD).txt\\"; echo wrote in $PWD"]\n'
+    )
+    g("add", "-A")
+    g("commit", "-qm", "init")
+    return g
+
+
+def test_parallel_editors_get_their_own_worktrees(capsys, repo):
+    code, out, _ = run(capsys, '(writer! "plan A" & writer! "plan B") | `cat`')
+    assert code == 0, out
+    branches = repo("branch", "--list", "pipette/*").split()
+    assert len(branches) == 2
+    assert out.count("[work is on git branch pipette/") == 2 and "1 file changed" in out
+    for b in branches:  # each branch has its own commit with its own file
+        assert len(repo("diff", "--name-only", "main", b).split()) == 1
+    assert repo("status", "--porcelain").strip() == ""  # the main checkout is untouched
+    assert len(repo("worktree", "list").splitlines()) == 1  # worktrees removed, branches kept
+
+
+def test_single_editor_works_in_place(capsys, repo):
+    code, out, _ = run(capsys, 'writer! "only one" & mock "reader"')
+    assert code == 0 and "work is on git branch" not in out
+    assert repo("branch", "--list", "pipette/*").strip() == ""
+    assert "?? " in repo("status", "--porcelain")  # it wrote here
+
+
+def test_parallel_editors_need_git(capsys):
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text('[agents.writer]\ncmd = "cat"\n')
+    code, data = run_json(capsys, '(writer! & writer!)', "x")
+    assert code == 2 and "git" in data["error"]
+    code, out, _ = run(capsys, "-n", '(writer! "a" & writer! "b")')
+    assert "own git worktree" in out
+
+
+def test_socket_stdin_that_never_closes_is_not_input(capsys, monkeypatch):
+    import socket
+    import time
+
+    ours, theirs = socket.socketpair()
+    monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
+    t0 = time.time()
+    code, out, _ = run(capsys, '"no input: [{}]"')
+    assert (code, out) == (0, "no input: []\n") and time.time() - t0 < 5
+    theirs.close()
+    ours.close()
+
+
+def test_socket_stdin_with_data_is_input(capsys, monkeypatch):
+    import socket
+
+    ours, theirs = socket.socketpair()
+    theirs.sendall(b"piped text")
+    theirs.close()
+    monkeypatch.setattr(sys, "stdin", ours.makefile("r"))
+    assert run(capsys, "`cat`")[:2] == (0, "piped text\n")
+    ours.close()
+
+
+# --------------------------------------------------------------------------- what a claude step reports
+
+FAKE_CLAUDE = """#!{python}
+import json, sys, time
+prompt = sys.stdin.read()
+def emit(**ev): print(json.dumps(ev), flush=True)
+def tool(name, **inp): emit(type="assistant", message={{"content": [{{"type": "tool_use", "name": name, "input": inp}}]}})
+emit(type="system", subtype="init")
+tool("Read", file_path="notes.md")
+tool("Bash", command="python3 calc.py")
+if "hang" in prompt: time.sleep(60)
+if "die" in prompt: sys.exit("boom")
+allowed = "Bash" in sys.argv
+denials = [] if allowed else [{{"tool_name": "Bash", "tool_input": {{"command": "python3 calc.py"}}}}] * 2
+emit(type="result", subtype="success", is_error=False, result="ran it" if allowed else "could not run it",
+     total_cost_usd=0.25, permission_denials=denials)
+"""
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    exe = tmp_path / "bin" / "claude"
+    exe.parent.mkdir()
+    exe.write_text(FAKE_CLAUDE.format(python=sys.executable))
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{exe.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_denied_tool_calls_are_reported(capsys, fake_claude):
+    code, out, err = run(capsys, 'claude! "go"')
+    assert (code, out) == (0, "could not run it\n")
+    assert "denied permission for: Bash: python3 calc.py" in err and "`!!`" in err
+    assert "denied Bash: python3 calc.py" in run(capsys, "log")[1]
+    assert json.loads(run(capsys, "wait", "--json")[1])["denied"][0]["calls"] == ["Bash: python3 calc.py"]
+    assert run(capsys, "-q", 'claude "go"')[2] == ""
+
+
+def test_double_bang_lets_claude_run_commands(capsys, fake_claude):
+    code, data = run_json(capsys, 'claude!! "go"')
+    assert code == 0 and data["output"] == "ran it" and data["denied"] == [] and data["cost_usd"] == 0.25
+
+
+def test_run_args_for_cmd_agents(capsys):
+    Path(".pipette").mkdir()
+    Path(".pipette/config.toml").write_text(
+        '[agents.show]\ncmd = ["echo", "base"]\nwrite_args = ["edit"]\nrun_args = ["run"]\n'
+        '[agents.old]\ncmd = ["echo", "base"]\nwrite_args = ["edit"]\n')
+    for expr, want in (("show", "base"), ("show!", "base edit"), ("show!!", "base run"), ("old!!", "base edit")):
+        assert run(capsys, expr, "x")[:2] == (0, want + "\n")
+
+
+def test_verbose_shows_tool_calls(capsys, fake_claude):
+    assert "· claude Read: notes.md" in run(capsys, "-v", 'claude "go"')[2]
+
+
+def test_claude_without_a_result_fails_and_shows_in_log(capsys, fake_claude):
+    code, data = run_json(capsys, "--retries", "0", 'claude "die"')
+    assert code == 4 and "boom" in data["error"]
+    assert "failed: claude exited 1 without a result: boom" in run(capsys, "log")[1]
+
+
+def test_timeout_kills_a_streaming_step(capsys, fake_claude):
+    import time
+
+    t0 = time.time()
+    code, data = run_json(capsys, "--timeout", "1", 'claude "hang"')
+    assert code == 3 and "time limit" in data["error"] and time.time() - t0 < 10
+
+
+def test_log_shows_what_a_running_step_is_doing(capsys, fake_claude):
+    import time
+
+    run_id = run(capsys, "-q", "--bg", 'claude "hang"')[1].strip()
+    for _ in range(100):
+        out = run(capsys, "log", run_id)[1]
+        if "2 tool calls" in out:
+            break
+        time.sleep(0.1)
+    assert "running for" in out and "· Read: notes.md" in out and "· Bash: python3 calc.py" in out
+    run(capsys, "stop", "--now", run_id)
+    assert run(capsys, "wait", run_id)[0] == 130
+
+
+# --------------------------------------------------------------------------- calling from scripts and sandboxes
+
+
+def test_pipeline_from_stdin(capsys):
+    code, out, _ = run(capsys, "-f", "-", "in", stdin='"it\'s `code`: {}" | `cat`')
+    assert (code, out) == (0, "it's `code`: in\n")
+    assert run(capsys, "-f", "-", "-", stdin='"x"')[0] == 2
+
+
+def test_unwritable_state_dir_is_explained(capsys, tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("PIPETTE_HOME", str(tmp_path / "file"))
+    code, data = run_json(capsys, '"x"')
+    assert code == 4 and "PIPETTE_HOME" in data["error"]
+
+
+def test_run_files_are_never_seen_half_written(home):
+    import threading
+
+    from pipette.store import Ledger
+
+    r = Run.create({"expr": "x" * 20000})
+    led = Ledger.create(r.ledger_path, 5, 1.0)
+    done = threading.Event()
+
+    def write():
+        for k in range(300):
+            r.update(n=k)
+            led.set_limits(max_calls=5)
+        done.set()
+
+    t = threading.Thread(target=write)
+    t.start()
+    while not done.is_set():
+        assert Run(r.dir).meta()["status"] == "running"
+        assert led.read()["max_cost"] == 1.0
+    t.join()
+
+
+def test_launcher_does_not_overwrite_a_finished_background_run(home):
+    r = Run.create({"expr": "x"})
+    r.update(status="ok", pid=None, exit=0)
+    r.launched(12345)
+    assert r.meta()["status"] == "ok" and r.meta()["pid"] is None

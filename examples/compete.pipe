@@ -1,0 +1,6 @@
+# Two agents implement the same task, each on its own branch; a judge reads both diffs.
+# usage: pipette -f examples/compete.pipe "add retries to the HTTP client"
+(claude! "Implement this: {task}" & codex! "Implement this: {task}")
+| `for b in $(git branch --list "pipette/{run}/*" --format="%(refname:short)"); do echo "=== $b"; git diff HEAD...$b; done`
+| claude "These diffs are competing implementations of: {task}
+          Pick the better branch, name it, and explain why in a few lines."

@@ -5,10 +5,12 @@ Grammar, loosest binding first:
     seq   := par ("|" par)*                  a | b       pipe a into b; stops at the first failure
     par   := cond ("&" cond)*                a & b       same input to both, in parallel; outputs merged
     cond  := post ["?" seq [":" cond]]       c ? a : b   run c as a check, then a if it passed, else b
-    post  := atom ("?" | "*" [N] | "**" [N] | "!")*
-    atom  := "(" seq ")" ["!"] [STRING]      a group; a trailing string becomes every inner agent's prompt
-           | NAME ["!"] [STRING]             an agent or a saved pipe, with an optional prompt
+    post  := atom ("?" | "*" [N] | "**" [N] | "!" | "!!")*
+    atom  := "(" seq ")" ["!"|"!!"] [STRING] a group; a trailing string becomes every inner agent's prompt
+           | NAME ["!"|"!!"] [STRING]        an agent or a saved pipe, with an optional prompt
            | STRING | `shell command` | /regex/flags
+
+`!` lets an agent edit files; `!!` lets it edit files and run commands.
 
 A postfix `?` is a check when the next token cannot start a step, and the
 start of a branch (`c ? a : b`) when it can. That one token of lookahead is
@@ -76,7 +78,12 @@ class Check(Node):
 class Agent(Node):
     name: str
     prompt: Optional[str] = None
-    write: bool = False
+    write: bool = False  # ! may edit files
+    run: bool = False  # !! may also run commands; implies write
+
+    @property
+    def title(self) -> str:
+        return self.name + ("!!" if self.run else "!" if self.write else "")
 
 
 @dataclass(eq=False)
@@ -312,7 +319,7 @@ class Parser:
                     n = t.val
                 node = Loop(node, n, forever)
             elif self.op("!"):
-                self.set_write(node, self.next())
+                self.grant(node)
             else:
                 return node
 
@@ -342,8 +349,8 @@ class Parser:
         self.err(f"expected a step, found {t.val!r}")
 
     def modifiers(self, node: Node) -> Node:
-        while self.op("!"):
-            self.set_write(node, self.next())
+        if self.op("!"):
+            self.grant(node)
         if self.peek().kind == "STR":
             t = self.next()
             if not distribute(node, t.val):
@@ -364,12 +371,18 @@ class Parser:
                 return Pipe(name, body)
         return Agent(name)
 
-    def set_write(self, node: Node, tok: Tok):
+    def grant(self, node: Node):
+        """Consume `!` or `!!` and give that permission to every agent under `node`."""
+        tok, bangs = self.peek(), 0
+        while self.op("!"):
+            self.next()
+            bangs += 1
         agents = [a for a in walk(node) if isinstance(a, Agent)]
         if not agents:
-            self.err("`!` (may edit files) only applies to agents", tok)
+            self.err("`!` (may edit files) and `!!` (and run commands) only apply to agents", tok)
         for a in agents:
             a.write = True
+            a.run = a.run or bangs >= 2
 
 
 def distribute(node: Node, prompt: str) -> int:
@@ -426,7 +439,7 @@ def unparse(n: Node) -> str:
     if isinstance(n, Check):
         return wrap(n.body, 4) + "?"
     if isinstance(n, Agent):
-        return n.name + ("!" if n.write else "") + (f" {quote(n.prompt)}" if n.prompt is not None else "")
+        return n.title + (f" {quote(n.prompt)}" if n.prompt is not None else "")
     if isinstance(n, Shell):
         return "`" + n.cmd.replace("`", "\\`") + "`"
     if isinstance(n, Regex):
@@ -451,7 +464,9 @@ def tree(n: Node, max_iter: int = 10, detail: Optional[Callable] = None) -> list
         if isinstance(x, Seq):
             return f"pipe ({len(x.items)} steps, stops at the first failure)"
         if isinstance(x, Par):
-            return f"parallel ×{len(x.items)} (same input, outputs merged)"
+            writers = [c for c in x.items if any(isinstance(a, Agent) and a.write for a in walk(c))]
+            extra = "; each editing branch gets its own git worktree" if len(writers) >= 2 else ""
+            return f"parallel ×{len(x.items)} (same input, outputs merged{extra})"
         if isinstance(x, Cond):
             return "branch"
         if isinstance(x, Loop):
