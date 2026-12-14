@@ -497,3 +497,33 @@ def test_unwritable_state_dir_is_explained(capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("PIPETTE_HOME", str(tmp_path / "file"))
     code, data = run_json(capsys, '"x"')
     assert code == 4 and "PIPETTE_HOME" in data["error"]
+
+
+def test_run_files_are_never_seen_half_written(home):
+    import threading
+
+    from pipette.store import Ledger
+
+    r = Run.create({"expr": "x" * 20000})
+    led = Ledger.create(r.ledger_path, 5, 1.0)
+    done = threading.Event()
+
+    def write():
+        for k in range(300):
+            r.update(n=k)
+            led.set_limits(max_calls=5)
+        done.set()
+
+    t = threading.Thread(target=write)
+    t.start()
+    while not done.is_set():
+        assert Run(r.dir).meta()["status"] == "running"
+        assert led.read()["max_cost"] == 1.0
+    t.join()
+
+
+def test_launcher_does_not_overwrite_a_finished_background_run(home):
+    r = Run.create({"expr": "x"})
+    r.update(status="ok", pid=None, exit=0)
+    r.launched(12345)
+    assert r.meta()["status"] == "ok" and r.meta()["pid"] is None

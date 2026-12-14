@@ -346,12 +346,13 @@ def denials(steps: list) -> list:
 def spawn_background(run: Run, args) -> int:
     """Hand a prepared run to a detached `pipette resume --detached`. Its stdout goes to
     stdout.txt and its progress lines to progress.log, both in the run directory."""
+    run.update(status="running", pid=None, background=True)
     with open(run.dir / "stdout.txt", "ab") as out, open(run.dir / "progress.log", "ab") as log:
         child = subprocess.Popen(
             [sys.executable, "-m", "pipette", "resume", run.id, "--detached", "-v"],
             stdin=subprocess.DEVNULL, stdout=out, stderr=log, cwd=run.meta()["cwd"], start_new_session=True,
         )
-    run.update(status="running", pid=child.pid, background=True)
+    run.launched(child.pid)
     if args.json:
         print(json.dumps({"ok": True, "run": run.id, "status": "running", "pid": child.pid}))
     else:
