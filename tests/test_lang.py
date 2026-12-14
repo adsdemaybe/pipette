@@ -102,7 +102,7 @@ def test_unparse_round_trips(src):
     ("a && b", "no &&"),
     ("a || b", "no ||"),
     ('claude "oops', "unterminated string"),
-    ("`echo hi`!", "only applies to agents"),
+    ("`echo hi`!", "only apply to agents"),
     ("(a | b", "expected ')'"),
     ("a |", "ends early"),
     ("a > out.txt", "use `...`"),
