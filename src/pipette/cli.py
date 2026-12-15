@@ -495,7 +495,7 @@ def cmd_resume(argv: list) -> int:
     journal = run.journal()
     cache = {r["key"]: r for r in journal if "key" in r}
     logged = {r["logged"] for r in journal if "logged" in r}
-    threads = {r["session"]: r["id"] for r in journal if r.get("event") == "thread"}  # forks to keep talking to
+    threads = {r["of"]: r["id"] for r in journal if r.get("event") == "thread"}  # forks to keep talking to
     if args.bg:
         return spawn_background(run, args)
     if not args.quiet and not args.detached:

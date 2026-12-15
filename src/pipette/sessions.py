@@ -68,7 +68,8 @@ def _run(argv: list, timeout: float = 15) -> Optional[str]:
     return r.stdout if r.returncode == 0 else None
 
 
-CWD_RE = re.compile(r'"(?:cwd|relocatedCwd)":"((?:[^"\\]|\\.)*)"')
+CWD_RE = re.compile(r'"(?:cwd|relocatedCwd)":\s*"((?:[^"\\]|\\.)*)"')
+KIND_RE = re.compile(r'^\{\s*"type":\s*"(custom-title|agent-name|ai-title|last-prompt)"')
 
 
 def _tail(path: Path) -> list:
@@ -91,18 +92,17 @@ def _from_transcript(path: Path) -> Session:
         pass
     titles: dict = {}
     for line in _tail(path):
-        head = line[:40]
-        for kind, key in TITLE_KEYS:
-            if f'"type":"{kind}"' in head:
-                try:
-                    titles[kind] = str(json.loads(line).get(key) or "") or titles.get(kind, "")
-                except ValueError:
-                    pass
-        if '"type":"last-prompt"' in head:
+        k = KIND_RE.match(line)
+        if k:
             try:
-                s.prompt = str(json.loads(line).get("lastPrompt") or "") or s.prompt
+                rec = json.loads(line)
             except ValueError:
-                pass
+                rec = {}
+            if k.group(1) == "last-prompt":
+                s.prompt = str(rec.get("lastPrompt") or "") or s.prompt
+            else:
+                key = dict(TITLE_KEYS)[k.group(1)]
+                titles[k.group(1)] = str(rec.get(key) or "") or titles.get(k.group(1), "")
         m = CWD_RE.search(line)
         if m:
             try:

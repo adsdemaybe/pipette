@@ -617,7 +617,7 @@ def test_session_step_forks_once_and_keeps_talking_to_the_fork(capsys, fake_sess
     assert fork != AUTH and "--fork-session" not in second["argv"] and "--no-session-persistence" not in second["argv"]
     assert first["cwd"] == second["cwd"] == str(fake_sessions["auth_dir"])  # works in the session's own folder
     assert (fake_sessions["state"] / AUTH).read_text() == "auth knows: retry was dropped on purpose"  # untouched
-    assert f"@auth is now session {fork}" in run(capsys, "log", "-f")[1]
+    assert f'@"auth service" is now session {fork}' in run(capsys, "log", "-f")[1]
 
 
 def test_two_sessions_talk_in_a_loop(capsys, fake_sessions):

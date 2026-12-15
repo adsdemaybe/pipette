@@ -172,7 +172,7 @@ class Engine:
         self.plock = threading.Lock()
         self.loglock = threading.Lock()
         self.steps: list = []
-        self.threads = dict(threads or {})  # "@name" -> the fork this run made of that session
+        self.threads = dict(threads or {})  # "claude:<session id>" -> the fork this run made of it
         self.tlocks: dict = {}  # one call at a time per session, so a fork is made once and never raced
 
     # ------------------------------------------------------------------ control
@@ -442,17 +442,19 @@ class Engine:
     def call_with_retries(self, spec, prompt: str, n: Agent, label: str, fr: Frame, note: Callable, key: str = ""):
         if spec.kind != "session":
             return self._call_with_retries(spec, prompt, n, label, fr, note)
+        # Keyed by the session, not by how the step names it: @auth and @"auth service" share a fork.
+        tkey = f"{spec.session.cli}:{spec.session.id}"
         with self.plock:
-            lock = self.tlocks.setdefault(n.name, threading.Lock())
+            lock = self.tlocks.setdefault(tkey, threading.Lock())
         with lock:
             cwd = spec.session.cwd if spec.session.cwd and os.path.isdir(spec.session.cwd) else fr.cwd
             out = self._call_with_retries(spec, prompt, n, label, fr, note, cwd=cwd,
-                                          thread=self.threads.get(n.name),
+                                          thread=self.threads.get(tkey),
                                           fork_title=sessions.fork_title(spec.session, self.run.id))
             tid = out.meta.get("thread")
-            if tid and self.threads.get(n.name) != tid:
-                self.threads[n.name] = tid
-                self.event("thread", key, session=n.name, id=tid)
+            if tid and self.threads.get(tkey) != tid:
+                self.threads[tkey] = tid
+                self.event("thread", key, session=n.title.rstrip("!"), of=tkey, id=tid)
             return out
 
     def _call_with_retries(self, spec, prompt: str, n: Agent, label: str, fr: Frame, note: Callable,
