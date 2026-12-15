@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import agents
+from . import agents, sessions
 from .agents import AgentError
 from .lang import Agent, Check, Cond, Lit, Loop, Node, Par, Pipe, Regex, Seq, Shell, short, unparse
 from .store import Budget, LimitExceeded, Run
@@ -156,7 +156,7 @@ class Engine:
                  max_iter: int = 10, parallel: int = 4, deadline: Optional[float] = None,
                  retries: int = 2, retry_delay: float = 10.0, worktrees: Optional[Worktrees] = None,
                  progress: Optional[Progress] = None, env: Optional[dict] = None,
-                 cache: Optional[dict] = None, logged: Optional[set] = None):
+                 cache: Optional[dict] = None, logged: Optional[set] = None, threads: Optional[dict] = None):
         self.ast, self.task, self.run, self.budget, self.specs = ast, task, run, budget, specs
         self.log_path = Path(log_path)
         self.max_iter, self.deadline = max_iter, deadline
@@ -172,6 +172,8 @@ class Engine:
         self.plock = threading.Lock()
         self.loglock = threading.Lock()
         self.steps: list = []
+        self.threads = dict(threads or {})  # "@name" -> the fork this run made of that session
+        self.tlocks: dict = {}  # one call at a time per session, so a fork is made once and never raced
 
     # ------------------------------------------------------------------ control
 
@@ -421,7 +423,7 @@ class Engine:
             prompt = self.build_prompt(n, inp, fr, judge)
             if not prompt.strip():
                 raise StepError(f"{n.name} has nothing to do: give it a prompt or some input")
-            out = self.call_with_retries(spec, prompt, n, label, fr, note)
+            out = self.call_with_retries(spec, prompt, n, label, fr, note, key=f"{n.id}@{fr.tag}#{digest(inp)}")
             self.budget.charge(out.cost)
             text = out.text.strip()
             if judge:
@@ -437,7 +439,24 @@ class Engine:
 
         return self.leaf(n, inp, fr, label, go)
 
-    def call_with_retries(self, spec, prompt: str, n: Agent, label: str, fr: Frame, note: Callable):
+    def call_with_retries(self, spec, prompt: str, n: Agent, label: str, fr: Frame, note: Callable, key: str = ""):
+        if spec.kind != "session":
+            return self._call_with_retries(spec, prompt, n, label, fr, note)
+        with self.plock:
+            lock = self.tlocks.setdefault(n.name, threading.Lock())
+        with lock:
+            cwd = spec.session.cwd if spec.session.cwd and os.path.isdir(spec.session.cwd) else fr.cwd
+            out = self._call_with_retries(spec, prompt, n, label, fr, note, cwd=cwd,
+                                          thread=self.threads.get(n.name),
+                                          fork_title=sessions.fork_title(spec.session, self.run.id))
+            tid = out.meta.get("thread")
+            if tid and self.threads.get(n.name) != tid:
+                self.threads[n.name] = tid
+                self.event("thread", key, session=n.name, id=tid)
+            return out
+
+    def _call_with_retries(self, spec, prompt: str, n: Agent, label: str, fr: Frame, note: Callable,
+                           cwd: Optional[str] = None, **session):
         """Call an agent; on a transient failure wait 1x, 3x, 9x retry_delay and try again.
         Every attempt counts against the budget."""
         attempt = 0
@@ -447,8 +466,9 @@ class Engine:
             try:
                 with self.sem:
                     return agents.call(spec, prompt, perms=agents.permission_args(spec, n.write, n.run),
-                                       run=functools.partial(self.run_proc, cwd=fr.cwd), note=note,
-                                       remaining_cost=self.budget.remaining_cost(), timeout=self.time_left())
+                                       run=functools.partial(self.run_proc, cwd=cwd or fr.cwd), note=note,
+                                       remaining_cost=self.budget.remaining_cost(), timeout=self.time_left(),
+                                       **session)
             except AgentError as e:
                 if not e.transient or attempt >= self.retries:
                     raise

@@ -7,6 +7,7 @@ Built in:
     openai:MODEL       an OpenAI-compatible endpoint: OPENAI_BASE_URL, OPENAI_API_KEY
     py:MODULE:FUNC     a Python function str -> str | bool | (bool, str); free, not counted as a call
     mock[:fail]        echoes its prompt, judges PASS (or FAIL); for trying pipelines at no cost
+    @NAME, @agy:ID     an existing Claude Code session (forked) or agy conversation (see sessions.py)
 
 Config agents (config.toml) name one of these with defaults, or wrap any CLI:
 
@@ -36,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 
+from . import sessions
 from .store import LimitExceeded
 
 BUILTINS = ("claude", "codex", "ollama", "openai", "py", "mock")
@@ -71,7 +73,7 @@ def looks_transient(text: str) -> bool:
 @dataclass
 class Spec:
     name: str
-    kind: str  # claude codex http cmd py mock
+    kind: str  # claude codex http cmd py mock session
     model: Optional[str] = None
     url: Optional[str] = None
     key_env: Optional[str] = None
@@ -86,6 +88,7 @@ class Spec:
     timeout: Optional[float] = None
     retry: bool = False  # cmd agents: treat every failure as transient
     price: Optional[tuple] = None  # http agents: ($ per 1M input tokens, $ per 1M output tokens)
+    session: Optional[sessions.Session] = None  # session agents: the session to fork or continue
 
     @property
     def counted(self) -> bool:
@@ -104,6 +107,11 @@ class Out:
 
 
 def resolve(name: str, cfg_agents: dict, _seen: tuple = ()) -> Spec:
+    if name.startswith("@"):
+        try:
+            return Spec(name, "session", session=sessions.find(name))
+        except sessions.SessionNotFound as e:
+            raise UnknownAgent(str(e)) from None
     base, _, variant = name.partition(":")
     variant = variant or None
     if base in cfg_agents:
@@ -171,6 +179,8 @@ def resolve(name: str, cfg_agents: dict, _seen: tuple = ()) -> Spec:
 def check_available(spec: Spec) -> Optional[str]:
     """A reason this agent cannot run here, or None. Cheap: no network, no imports."""
     exe = {"claude": "claude", "codex": "codex"}.get(spec.kind) or (spec.argv[0] if spec.kind == "cmd" else None)
+    if spec.kind == "session":
+        exe = spec.session.cli
     if exe and not shutil.which(exe):
         return f"{spec.name}: `{exe}` is not on PATH"
     if spec.kind == "http" and spec.key_env and not os.environ.get(spec.key_env):
@@ -186,7 +196,9 @@ def permission_args(spec: Spec, write: bool, run: bool) -> list:
     """The flags that turn `!` (edit files) and `!!` (edit files and run commands) into permissions."""
     run = run or spec.run
     write = write or spec.write or run
-    if spec.kind == "claude":
+    if spec.kind == "session" and spec.session.cli == "agy":
+        return ["--dangerously-skip-permissions"] if run else ["--mode", "accept-edits"] if write else []
+    if spec.kind in ("claude", "session"):
         # Headless Claude Code denies whatever would prompt, and acceptEdits still prompts for most commands.
         return (["--permission-mode", "acceptEdits"] if write else []) + (["--allowedTools", "Bash"] if run else [])
     if spec.kind == "codex":  # --full-auto already runs commands, inside codex's own sandbox
@@ -210,6 +222,15 @@ def describe(spec: Spec, write: bool, run: bool = False) -> str:
         s = shlex.join(spec.argv) + flags
     elif spec.kind == "py":
         s = f"python {spec.target}  (free)"
+    elif spec.kind == "session":
+        se = spec.session
+        title = f'"{se.title}" ' if se.title else ""
+        where = f", in {se.cwd}" if se.cwd else ""
+        if se.cli == "agy":
+            return f"$ agy -p --conversation {se.id}{flags}  (continues {title}itself: agy cannot fork)"
+        return (f"$ claude -p --resume {se.id[:8]}… --fork-session{flags}  "
+                f"(forks the {'open' if se.open else 'saved'} session {title.strip()}{where}; "
+                "later calls in the run continue the fork)")
     else:
         s = "mock: no model is called"
     if spec.args and spec.kind in ("claude", "codex", "cmd"):
@@ -228,12 +249,22 @@ def _tail(s: str, n: int = 1500) -> str:
 
 
 def call(spec: Spec, prompt: str, *, perms: list, run: Runner, remaining_cost: Optional[float] = None,
-         timeout: Optional[float] = None, note: Callable = lambda activity: None) -> Out:
-    """Call an agent. `perms` are its permission_args; `note` hears what it is doing, if it says."""
+         timeout: Optional[float] = None, note: Callable = lambda activity: None,
+         thread: Optional[str] = None, fork_title: str = "") -> Out:
+    """Call an agent. `perms` are its permission_args; `note` hears what it is doing, if it says.
+    A session agent continues `thread` (a fork made earlier in this run) or, with none, forks
+    the session; the fork's id comes back as meta["thread"]."""
     if spec.system and spec.kind not in ("claude", "http"):
         prompt = f"{spec.system}\n\n{prompt}"
     if spec.kind == "claude":
         return _claude(spec, prompt, perms, run, remaining_cost, note)
+    if spec.kind == "session" and spec.session.cli == "agy":
+        return _agy_session(spec, prompt, perms, run)
+    if spec.kind == "session":
+        resume = ["--resume", thread] if thread else ["--resume", spec.session.id, "--fork-session"]
+        if not thread and fork_title:
+            resume += ["--name", fork_title]
+        return _claude(spec, prompt, perms, run, remaining_cost, note, resume)
     if spec.kind == "codex":
         return _codex(spec, prompt, perms, run)
     if spec.kind == "http":
@@ -260,9 +291,10 @@ def tool_label(name: str, inp) -> str:
     return f"{name}: {subject}" if subject else name
 
 
-def _claude(spec: Spec, prompt: str, perms: list, run: Runner, remaining_cost: Optional[float], note: Callable) -> Out:
+def _claude(spec: Spec, prompt: str, perms: list, run: Runner, remaining_cost: Optional[float], note: Callable,
+            resume: Optional[list] = None) -> Out:
     # stream-json (which needs --verbose) is one JSON event per line; the last is the result
-    argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+    argv = ["claude", "-p", "--output-format", "stream-json", "--verbose"] + (resume or ["--no-session-persistence"])
     if spec.model:
         argv += ["--model", spec.model]
     argv += perms
@@ -301,7 +333,24 @@ def _claude(spec: Spec, prompt: str, perms: list, run: Runner, remaining_cost: O
         transient = (isinstance(status, int) and (status in TRANSIENT_HTTP or status >= 500)) or looks_transient(why)
         raise AgentError(f"{spec.name}: {_tail(why)}", transient=transient)
     denied = [tool_label(x.get("tool_name", "tool"), x.get("tool_input")) for x in d.get("permission_denials") or []]
-    return Out(str(d.get("result", "")), cost, {"denied": list(dict.fromkeys(denied))})
+    meta = {"denied": list(dict.fromkeys(denied))}
+    if resume and d.get("session_id"):
+        meta["thread"] = d["session_id"]
+    return Out(str(d.get("result", "")), cost, meta)
+
+
+def _agy_session(spec: Spec, prompt: str, perms: list, run: Runner) -> Out:
+    argv = ["agy", "-p", prompt, "--conversation", spec.session.id, "--output-format", "json"] + perms
+    rc, out, err = run(argv, "")
+    try:
+        d = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+    except ValueError:
+        d = {}
+    if rc != 0 or not isinstance(d, dict) or str(d.get("status", "")).upper() != "SUCCESS":
+        why = (d.get("error") or d.get("response") or "") if isinstance(d, dict) else ""
+        why = _tail(str(why) or err or out) or f"exited {rc}"
+        raise AgentError(f"{spec.name}: {why}", transient=looks_transient(why))
+    return Out(str(d.get("response", "")).strip(), 0.0, {"thread": d.get("conversation_id") or spec.session.id})
 
 
 def denial_hint(denied: list, write: bool, run: bool) -> str:

@@ -527,3 +527,144 @@ def test_launcher_does_not_overwrite_a_finished_background_run(home):
     r.update(status="ok", pid=None, exit=0)
     r.launched(12345)
     assert r.meta()["status"] == "ok" and r.meta()["pid"] is None
+
+
+# --------------------------------------------------------------------------- existing sessions (@name)
+
+FAKE_SESSION_CLAUDE = """#!{python}
+import json, os, sys, uuid
+state = os.environ["FAKE_STATE"]
+args = sys.argv[1:]
+if args[:1] == ["agents"]:
+    print(os.environ.get("FAKE_AGENTS", "[]"))
+    sys.exit()
+with open(os.path.join(state, "calls.jsonl"), "a") as f:
+    f.write(json.dumps({{"argv": args, "cwd": os.getcwd()}}) + "\\n")
+sid = args[args.index("--resume") + 1]
+history = os.path.join(state, sid)
+seen = open(history).read().splitlines() if os.path.exists(history) else []
+if "--fork-session" in args:
+    sid = str(uuid.uuid4())
+seen.append(sys.stdin.read().strip().splitlines()[0])
+open(os.path.join(state, sid), "w").write("\\n".join(seen))
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+                  "result": " / ".join(seen), "total_cost_usd": 0.01}}))
+"""
+
+FAKE_AGY = """#!{python}
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["conversations", "list"]:
+    print("Saved conversations: 1\\n\\nID  SIZE  MODIFIED  STATUS  TITLE")
+    print("f9f177ec-048f-45e0-8520-e1c010c1dafe  1.0 KB    2026-12-14 10:00  idle    Codeword game")
+    sys.exit()
+cid = args[args.index("--conversation") + 1]
+print(json.dumps({{"conversation_id": cid, "status": "SUCCESS", "response": "agy heard: " + args[1] + " " + " ".join(args[2:])}}))
+"""
+
+AUTH = "11111111-2222-3333-4444-555555555555"
+API = "66666666-7777-8888-9999-000000000000"
+
+
+def transcript(root, sid, title, cwd, kind="custom-title", key="customTitle"):
+    folder = root / "projects" / "-some-project"
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "user", "cwd": str(cwd), "sessionId": sid, "message": {"content": "hi"}},
+             {"type": kind, key: title, "sessionId": sid}]
+    (folder / f"{sid}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
+@pytest.fixture
+def fake_sessions(tmp_path, monkeypatch):
+    from pipette import sessions
+
+    monkeypatch.setattr(sessions, "_FOUND", {})
+    bin_dir, state, claude_dir = tmp_path / "sbin", tmp_path / "state", tmp_path / "claude-home"
+    for d in (bin_dir, state, claude_dir):
+        d.mkdir()
+    for name, src in (("claude", FAKE_SESSION_CLAUDE), ("agy", FAKE_AGY)):
+        (bin_dir / name).write_text(src.format(python=sys.executable))
+        (bin_dir / name).chmod(0o755)
+    (state / AUTH).write_text("auth knows: retry was dropped on purpose")
+    (state / API).write_text("api knows: port 8417")
+    auth_dir, api_dir = tmp_path / "auth-project", tmp_path / "api-project"
+    auth_dir.mkdir()
+    api_dir.mkdir()
+    transcript(claude_dir, AUTH, "auth service", auth_dir)
+    transcript(claude_dir, API, "api gateway", api_dir, kind="ai-title", key="aiTitle")
+    transcript(claude_dir, "99999999-2222-3333-4444-555555555555", "auth service · old (pipette fork)", auth_dir)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_STATE", str(state))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("FAKE_AGENTS", json.dumps([
+        {"kind": "interactive", "status": "idle", "sessionId": API, "name": "api gateway", "cwd": str(api_dir),
+         "startedAt": 0}]))
+
+    def calls():
+        return [json.loads(x) for x in (state / "calls.jsonl").read_text().splitlines()]
+
+    return {"state": state, "calls": calls, "auth_dir": auth_dir, "api_dir": api_dir}
+
+
+def test_session_step_forks_once_and_keeps_talking_to_the_fork(capsys, fake_sessions):
+    code, out, _ = run(capsys, '@"auth service" "first" | @auth "second"')
+    assert code == 0
+    assert out == "auth knows: retry was dropped on purpose / first / second\n"
+    first, second = fake_sessions["calls"]()
+    assert first["argv"][first["argv"].index("--resume") + 1] == AUTH and "--fork-session" in first["argv"]
+    assert "(pipette fork)" in first["argv"][first["argv"].index("--name") + 1]
+    fork = second["argv"][second["argv"].index("--resume") + 1]
+    assert fork != AUTH and "--fork-session" not in second["argv"] and "--no-session-persistence" not in second["argv"]
+    assert first["cwd"] == second["cwd"] == str(fake_sessions["auth_dir"])  # works in the session's own folder
+    assert (fake_sessions["state"] / AUTH).read_text() == "auth knows: retry was dropped on purpose"  # untouched
+    assert f"@auth is now session {fork}" in run(capsys, "log", "-f")[1]
+
+
+def test_two_sessions_talk_in_a_loop(capsys, fake_sessions):
+    code, data = run_json(capsys, '(@auth "to api: {}" | @api "to auth: {}" | /to auth/)*3', "hello")
+    assert code == 0 and data["calls"] == 2
+    assert data["output"] == "api knows: port 8417 / to auth: auth knows: retry was dropped on purpose / to api: hello"
+    code, data = run_json(capsys, '(@auth "round {i}" | /round 3/)*5')
+    assert code == 0 and data["output"].endswith("round 1 / round 2 / round 3")  # the fork remembers every round
+
+
+def test_resume_continues_the_same_fork(capsys, fake_sessions):
+    code, _, _ = run(capsys, "-q", "--max-calls", "1", '@auth "one" | @auth "two"')
+    assert code == 3
+    code, out, _ = run(capsys, "resume", "-q", "--max-calls", "3")
+    assert code == 0 and out.endswith("/ one / two\n")
+    forks = [c for c in fake_sessions["calls"]() if "--fork-session" in c["argv"]]
+    assert len(forks) == 1
+
+
+def test_session_resolution_and_preview(capsys, fake_sessions):
+    code, out, _ = run(capsys, "-n", '@api "q"')
+    assert code == 0 and f"--resume {API[:8]}… --fork-session" in out and "open session" in out
+    assert run(capsys, "-n", f'@{AUTH[:8]} "q"')[0] == 0  # an id prefix
+    assert run(capsys, "-n", f'@{AUTH} "q"')[0] == 0  # a full id
+    code, out, _ = run(capsys, "-n", '@nothing "q"')
+    assert code == 2 and "no session matches @nothing" in out
+    transcript(Path(os.environ["CLAUDE_CONFIG_DIR"]), "12121212-2222-3333-4444-555555555555", "auth worker", "/x")
+    code, out, _ = run(capsys, "-n", '@"auth" "q"')
+    assert code == 2 and "matches 2 sessions" in out  # forks are never matched, so only 2
+
+
+def test_sessions_command_lists_open_saved_and_agy(capsys, fake_sessions):
+    code, out, _ = run(capsys, "sessions")
+    assert code == 0
+    assert out.index("open now") < out.index('@"api gateway"') < out.index('@"auth service"')
+    assert "@agy:f9f177ec" in out and "Codeword game" in out and "pipette fork" not in out
+    rows = json.loads(run(capsys, "sessions", "auth", "--json")[1])
+    assert [(r["ref"], r["cwd"]) for r in rows] == [('@"auth service"', str(fake_sessions["auth_dir"]))]
+
+
+def test_agy_session_continues_the_conversation(capsys, fake_sessions):
+    code, out, _ = run(capsys, '@agy:f9f177ec! "hi"')
+    assert code == 0 and out.startswith("agy heard: hi --conversation f9f177ec-048f-45e0-8520-e1c010c1dafe")
+    assert "--mode accept-edits" in out
+    assert "agy cannot fork" in run(capsys, "-n", '@agy:f9f177ec "q"')[1]
+
+
+def test_editing_sessions_in_parallel_need_no_worktree(capsys, fake_sessions):
+    code, out, _ = run(capsys, "-n", '@auth! "a" & @api! "b"')
+    assert code == 0 and "worktree" not in out

@@ -43,6 +43,7 @@ Requires Python 3.11+ and no other packages. To use agents, install the CLIs you
 | `(a \| b)*` / `*5` | repeat until it passes (default max 10) |
 | `(a \| b)**` / `**20` | repeat regardless of status, until N, the budget, `--timeout` or `pipette stop` |
 | `NAME` | a saved pipe; `NAME "prompt"` gives the prompt to its agents |
+| `@auth "question"` | an existing Claude Code session, by title or id; `@"a long title"`, `@agy:ID` ([below](#talking-to-existing-sessions)) |
 
 Prompts and text can use these templates: `{}` (the input), `{task}` (the pipeline's original input), `{i}` (the loop iteration), `{log}` (the loop history) and `{run}` (the run id). Shell commands get only `{i}` and `{run}`, so input text is never pasted into a shell command. They also see `$PIPETTE_I` and `$PIPETTE_RUN`.
 
@@ -95,6 +96,26 @@ When a parallel group has two or more branches with an editing agent (`!`), each
 ```
 
 A single editing agent works in place, as usual. Uncommitted changes in your checkout are not copied into the worktrees, and pipette prints a reminder when there are some. Python steps run inside pipette's own process, so they stay in the original directory.
+
+### Talking to existing sessions
+
+`@name` is a session you already have: one open in another terminal, one running in the background, or one you closed last week. `pipette sessions` lists them, and the ones open now come first.
+
+```sh
+pipette sessions                                   # what you can address, newest first
+pipette '@auth "Why did you drop the retry in the client?"'
+git diff | pipette '@auth "Does this break anything you built?" & @api "Same question."'
+pipette '(@auth "Reply to the API session:" | @api "Reply in one line, or say AGREED." | /AGREED/)*6' "agree on the token format"
+```
+
+- **The session is never changed.** The first `@auth` in a run forks the session with `claude -p --resume ID --fork-session`, so the fork starts with everything the session knew. Later `@auth` steps in the same run continue that fork, so in a loop each side remembers the earlier rounds. `pipette resume` continues the same fork too. The original transcript is untouched, and an open session doesn't see anything happen.
+- **Name it however is easiest.** A session can be written as its exact title, an id or an id prefix of 6 or more characters, or a piece of its title that only one session has. Quote titles with spaces: `@"TensorFlow learning to JAX"`. A name that matches several sessions is an error that lists them.
+- **It works in the session's own folder,** whatever directory you run pipette from. `@auth!` lets the fork edit files there, and `@auth!!` lets it run commands. Editing sessions running in parallel don't get worktrees.
+- **Forks are named `<title> · <run> (pipette fork)`,** so they're easy to tell apart in `claude --resume`. They never match `@name` and don't appear in `pipette sessions`.
+- **Cost.** A fork carries the session's whole history, so the first question to a long session costs more than a fresh `claude` step. The fork uses your default Claude model. `--max-cost` still applies.
+- **agy.** `@agy:ID` (an id or prefix from `pipette sessions`) continues an Antigravity conversation. agy has no fork, so this adds turns to the real conversation, and you choose that by writing `agy:`. `!` maps to `--mode accept-edits` and `!!` to `--dangerously-skip-permissions`.
+
+A message to a session that is open, which it sees and answers itself, is not supported yet. Claude Code can deliver those between sessions, but the sender has to stay running until the reply comes back.
 
 ## Saving one-liners
 
@@ -177,6 +198,8 @@ Paste this into a `CLAUDE.md` or `AGENTS.md`:
   As the input: pipette --json claude <<'EOF' ... EOF.  As the whole pipeline: pipette --json -f - <<'EOF' ... EOF
 - Run pipette outside your command sandbox: it writes to ~/.local/state/pipette, and the agent CLIs it starts need
   the network and their own config directories.
+- Ask another session what it knows: `pipette sessions --json` lists them; `pipette --json '@"its title" "question"'` asks
+  a copy of it, so the session itself is never changed.
 - Anything that may outlast your shell timeout: RUN=$(pipette --bg '...'), then `pipette wait $RUN --timeout 5m`
   (exit 124 means still running; wait again) and `pipette log $RUN` to see what it is doing right now.
 ```
@@ -234,6 +257,7 @@ These are the choices that shape the language, and why:
 
 - `claude` steps run full Claude Code, so each call carries its agent context. That cost about $0.005 per call on Haiku and about $0.10 for a first Sonnet call in testing, mostly prompt-cache writes. Prefer `claude:haiku` or a local model for cheap text steps. In testing, `--tools ""` and `--system-prompt` made calls much larger, not smaller.
 - Codex doesn't report dollars, so only `--max-calls` limits it. HTTP agents count dollars only when their config sets `price`.
-- Agents forget everything between loop rounds; only the text carries over. Resuming the same Claude/Codex session across iterations (`--resume <session>`) would let a fixer remember what it tried.
+- Fresh agents (`claude`, `codex`) forget everything between loop rounds; only the text carries over. Sessions (`@name`) do remember, because each run keeps talking to the same fork.
+- Session titles are read from Claude Code's own transcript files (`~/.claude/projects`, the latest 300). If Claude Code changes that format, `@` by title stops working, but `@<session id>` keeps working.
 - The final step's output is printed when it finishes; it does not stream.
 - The `codex` adapter follows the documented `codex exec` flags but has not been run against a real Codex install yet.

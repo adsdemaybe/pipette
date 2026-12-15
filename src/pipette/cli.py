@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, agents, lang, store
+from . import __version__, agents, lang, sessions, store
 from .agents import AgentError, Spec, UnknownAgent
 from .engine import Engine, Interrupted, Progress, StepError, Stopped, denial_line
 from .lang import Agent, PipeSyntaxError
@@ -30,7 +30,7 @@ pipette: compose AI agents, models and shell commands in one line. Text in, text
 
 usage: pipette [options] 'EXPR' [INPUT]     INPUT (or piped stdin) is the input; the result goes to stdout
        pipette [options] -f FILE.pipe [INPUT]        (-f - reads the pipeline from stdin, e.g. a heredoc)
-       pipette save NAME 'EXPR' | ls | runs | log [-f] [RUN] | wait [RUN] | resume [RUN] | stop [RUN]
+       pipette save NAME 'EXPR' | ls | sessions | runs | log [-f] [RUN] | wait [RUN] | resume [RUN] | stop [RUN]
 
 steps
   claude "prompt"       an agent: claude, claude:opus, codex, codex:MODEL, ollama:MODEL, openai:MODEL, mock
@@ -42,6 +42,9 @@ steps
   "text {}"             literal text
   /regex/i              check: passes if the input matches
   NAME                  a saved pipe; NAME "prompt" gives the prompt to its agents
+  @auth "question"      an existing Claude Code session, by title or id (`pipette sessions` lists them).
+                        The run forks it once and keeps talking to the fork; the session is untouched.
+                        @"a long title" quotes a title; @agy:ID continues an agy conversation itself.
 
 combining
   a | b                 b gets a's output; stops at the first failed step
@@ -78,9 +81,10 @@ examples
   pipette 'claude & codex & ollama:qwen3 | claude "Merge these into one best answer to: {task}"' "why is the sky blue?"
   git diff | pipette '(claude:opus & codex) "Review this diff." | claude "Merge these reviews; drop duplicates."'
   pipette '(codex! "Make the tests pass: {task}" | `pytest -q`? | claude "Review the change."?)*5' "fix #42"
+  pipette '(@auth "Reply to the api session:" | @api "Reply, or say AGREED." | /AGREED/)*6' "agree on the token format"
 """
 
-SUBCOMMANDS = ("save", "ls", "runs", "log", "wait", "resume", "stop", "help")
+SUBCOMMANDS = ("save", "ls", "sessions", "runs", "log", "wait", "resume", "stop", "help")
 DEFAULTS = {"max_calls": 50, "max_cost": None, "max_iter": 10, "timeout": None, "parallel": 4, "retries": 2}
 RUN_LIMITS = ("max_iter", "timeout", "parallel", "retries")  # kept in meta.json; calls and cost live in the ledger
 
@@ -265,7 +269,7 @@ def read_input(arg: Optional[str]) -> str:
     return ""
 
 
-def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logged=None) -> int:
+def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logged=None, threads=None) -> int:
     meta = run.meta()
     parents = [x for x in os.environ.get("PIPETTE_LEDGERS", "").split(os.pathsep) if x]
     budget = Budget(Ledger(run.ledger_path), parents)
@@ -283,7 +287,7 @@ def execute(run: Run, p: Prepared, task: str, lim: dict, args, cache=None, logge
         max_iter=lim["max_iter"], parallel=lim["parallel"],
         retries=lim["retries"], retry_delay=float(os.environ.get("PIPETTE_RETRY_DELAY", "10")), worktrees=trees,
         deadline=time.monotonic() + lim["timeout"] if lim["timeout"] else None,
-        progress=Progress(show, args.verbose, args.quiet), env=env, cache=cache, logged=logged,
+        progress=Progress(show, args.verbose, args.quiet), env=env, cache=cache, logged=logged, threads=threads,
     )
 
     def on_signal(signum, frame):
@@ -491,11 +495,12 @@ def cmd_resume(argv: list) -> int:
     journal = run.journal()
     cache = {r["key"]: r for r in journal if "key" in r}
     logged = {r["logged"] for r in journal if "logged" in r}
+    threads = {r["session"]: r["id"] for r in journal if r.get("event") == "thread"}  # forks to keep talking to
     if args.bg:
         return spawn_background(run, args)
     if not args.quiet and not args.detached:
         err(f"resuming {run.id}: {len(cache)} finished steps in the journal")
-    return execute(run, p, meta.get("task", ""), lim, args, cache=cache, logged=logged)
+    return execute(run, p, meta.get("task", ""), lim, args, cache=cache, logged=logged, threads=threads)
 
 
 def cmd_stop(argv: list) -> int:
@@ -551,6 +556,57 @@ def cmd_runs(argv: list) -> int:
     print(f"{'RUN':22} {'STATUS':11} {'CALLS':>5} {'COST':>8} {'AGE':>4}  PIPELINE")
     for x in rows:
         print(f"{x['id']:22} {x['status']:11} {x['calls']:>5} {'$%.3f' % x['cost']:>8} {x['age']:>4}  {lang.short(x['expr'], 70)}")
+    return 0
+
+
+def cmd_sessions(argv: list) -> int:
+    ap = argparse.ArgumentParser(prog="pipette sessions",
+                                 description="List the agent sessions a pipeline can talk to as @name.")
+    ap.add_argument("query", nargs="?", help="only sessions whose title contains this")
+    ap.add_argument("-a", "--all", action="store_true", help="every saved session found, not just the latest 20")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    found = sessions.claude_sessions() + sessions.agy_sessions()
+    if args.query:
+        q = args.query.lower()
+        found = [s for s in found if q in s.title.lower() or s.id.startswith(q)]
+    titles: dict = {}
+    for s in found:
+        titles[(s.cli, s.title.lower())] = titles.get((s.cli, s.title.lower()), 0) + 1
+
+    def ref(s: sessions.Session) -> str:
+        if s.cli == "agy" or not s.title or titles[(s.cli, s.title.lower())] > 1:
+            return ("@agy:" if s.cli == "agy" else "@") + s.id[:8]
+        return s.ref
+
+    rows = [{"ref": ref(s), "cli": s.cli, "id": s.id, "title": s.title, "prompt": lang.short(s.prompt, 200),
+             "open": s.open, "cwd": s.cwd, "age": _age(s.at) if s.at else ""} for s in found]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no sessions found" + (f" matching {args.query!r}" if args.query else ""))
+        return 0
+    home = str(Path.home())
+    groups = [("open now", [r for r in rows if r["open"] and r["cli"] == "claude"]),
+              ("claude code", [r for r in rows if not r["open"] and r["cli"] == "claude"]),
+              ("agy (continues the real conversation)", [r for r in rows if r["cli"] == "agy"])]
+    width = min(48, max(len(r["ref"]) for r in rows))
+    for name, group in groups:
+        shown = group if args.all or args.query or name == "open now" else group[:20]
+        if not shown:
+            continue
+        print(name)
+        for r in shown:
+            where = (r["cwd"] or "").replace(home, "~", 1)
+            about = r["title"] if r["ref"] != sessions.Session(r["cli"], r["id"], r["title"]).ref else ""
+            about = about or ("" if r["title"] else r["prompt"] and f"“{r['prompt']}”")
+            extra = f"  {lang.short(about, 60)}" if about else ""
+            print(f"  {r['ref']:{width}}  {r['age']:>4}  {where}{extra}")
+        if len(group) > len(shown):
+            print(f"  … {len(group) - len(shown)} more (--all)")
+        print()
+    print('use one as a step: pipette \'@name "your question"\'. A Claude session is forked, so it is never changed.')
     return 0
 
 
@@ -647,6 +703,8 @@ def event_line(r: dict) -> Optional[str]:
         return f"      · {lang.short(r['text'], 110)}"
     if r.get("event") == "fail":
         return f"  ✗ {where}{r['label']}  failed: {lang.short(r['text'], 160)}"
+    if r.get("event") == "thread":
+        return f"      · {r['session']} is now session {r['id']}"
     return None
 
 
@@ -776,6 +834,7 @@ def cmd_ls(argv: list) -> int:
     print("\nsaved pipes" + ("" if pipes else "  (none yet: pipette save NAME 'EXPR')"))
     for name, desc, path in pipes:
         print(f"  {name:18} {desc or lang.short(path.read_text(), 60)}")
+    print("\nexisting sessions: `pipette sessions` lists the ones you can use as @name")
     if cfg.files:
         print("\nconfig: " + ", ".join(map(str, cfg.files)))
     return 0
@@ -789,7 +848,7 @@ def main(argv: Optional[list] = None) -> int:
             print(HELP)
             return 0
         return {"save": cmd_save, "ls": cmd_ls, "runs": cmd_runs, "log": cmd_log, "wait": cmd_wait,
-                "resume": cmd_resume, "stop": cmd_stop}[cmd](rest)
+                "resume": cmd_resume, "stop": cmd_stop, "sessions": cmd_sessions}[cmd](rest)
     try:
         return cmd_run(argv)
     except BrokenPipeError:

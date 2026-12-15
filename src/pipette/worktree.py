@@ -45,8 +45,9 @@ def dirty(cwd) -> bool:
 
 
 def writer_branches(items: list) -> list:
-    """Indexes of the branches that contain an editing agent."""
-    return [k for k, c in enumerate(items) if any(isinstance(a, Agent) and a.write for a in walk(c))]
+    """Indexes of the branches that contain an editing agent. Sessions (`@name`) do not count:
+    they always work in their own folder."""
+    return [k for k, c in enumerate(items) if any(isinstance(a, Agent) and a.write and not a.session for a in walk(c))]
 
 
 def isolated_branches(items: list) -> list:
