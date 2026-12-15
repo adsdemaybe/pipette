@@ -8,6 +8,7 @@ Grammar, loosest binding first:
     post  := atom ("?" | "*" [N] | "**" [N] | "!" | "!!")*
     atom  := "(" seq ")" ["!"|"!!"] [STRING] a group; a trailing string becomes every inner agent's prompt
            | NAME ["!"|"!!"] [STRING]        an agent or a saved pipe, with an optional prompt
+           | "@" (REF | STRING) ["!"|"!!"] [STRING]   an existing session: @auth, @"my title", @agy:ID
            | STRING | `shell command` | /regex/flags
 
 `!` lets an agent edit files; `!!` lets it edit files and run commands.
@@ -82,8 +83,18 @@ class Agent(Node):
     run: bool = False  # !! may also run commands; implies write
 
     @property
+    def session(self) -> bool:
+        """An existing session (`@name`) rather than a fresh agent."""
+        return self.name.startswith("@")
+
+    @property
     def title(self) -> str:
-        return self.name + ("!!" if self.run else "!" if self.write else "")
+        name = self.name
+        if self.session:
+            prefix = "@agy:" if name.startswith("@agy:") else "@"
+            ref = name[len(prefix):]
+            name = prefix + (ref if re.fullmatch(r"[\w.\-~/]+", ref) else quote(ref))
+        return name + ("!!" if self.run else "!" if self.write else "")
 
 
 @dataclass(eq=False)
@@ -136,6 +147,7 @@ class Tok(NamedTuple):
 
 
 NAME_RE = re.compile(r"[A-Za-z_][\w.\-/~]*(?::[\w.\-/~]+)*")
+SESSION_RE = re.compile(r"(?:agy:)?[\w.\-~/]*")  # after @: a title, an id or an id prefix
 STR_ESCAPES = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
 REGEX_FLAGS = "imsx"
 
@@ -215,6 +227,15 @@ def lex(src: str) -> list:
         elif c in "|&()?:*!":
             toks.append(Tok("OP", c, start))
             i += 1
+        elif c == "@":
+            m = SESSION_RE.match(src, i + 1)
+            ref, i = m.group(), m.end()
+            if (not ref or ref == "agy:") and i < n and src[i] in "\"'":
+                raw, i = _read_delimited(src, i + 1, src[i], "session title")
+                ref += "".join(STR_ESCAPES.get(p[1], p) if len(p) == 2 else p for p in raw)
+            if not ref.removeprefix("agy:").strip():
+                raise PipeSyntaxError('@ names an existing session: @auth, @"its title" or @agy:ID', src, start)
+            toks.append(Tok("NAME", "@" + ref, start))
         elif c.isdigit():
             j = i
             while j < n and src[j].isdigit():
@@ -464,7 +485,7 @@ def tree(n: Node, max_iter: int = 10, detail: Optional[Callable] = None) -> list
         if isinstance(x, Seq):
             return f"pipe ({len(x.items)} steps, stops at the first failure)"
         if isinstance(x, Par):
-            writers = [c for c in x.items if any(isinstance(a, Agent) and a.write for a in walk(c))]
+            writers = [c for c in x.items if any(isinstance(a, Agent) and a.write and not a.session for a in walk(c))]
             extra = "; each editing branch gets its own git worktree" if len(writers) >= 2 else ""
             return f"parallel ×{len(x.items)} (same input, outputs merged{extra})"
         if isinstance(x, Cond):

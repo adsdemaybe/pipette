@@ -88,6 +88,7 @@ def test_comments_and_newlines():
     '/x\\/y/i? | "a\\"b"',
     '(a | b)? | c',
     'x ? (a & b) : c',
+    '@"a b" "q" | @agy:x & @y!! | (@z & @"w v")! "p"',
 ])
 def test_unparse_round_trips(src):
     once = unparse(parse(src))
@@ -136,3 +137,17 @@ def test_multiline_prompts_lose_layout_indentation():
           second line
             indented more"''')
     assert n.prompt == "first line\nsecond line\n  indented more"
+
+
+def test_sessions():
+    a = parse('@auth "why?"')
+    assert isinstance(a, Agent) and a.name == "@auth" and a.session and a.prompt == "why?"
+    assert parse('@"my long title"!! "go"').title == '@"my long title"!!'
+    assert parse('@agy:abc123 "q"').name == "@agy:abc123"
+    assert parse('@agy:"Some Title"').title == '@agy:"Some Title"'
+    assert parse("@1031c727").name == "@1031c727"
+    loop = parse('(@a "x" | @b "y" | /AGREED/)*5')
+    assert isinstance(loop, Loop) and [x.name for x in loop.body.items[:2]] == ["@a", "@b"]
+    for src in ('@ "x"', "@", '@agy: "x"', '@"" "x"'):
+        with pytest.raises(PipeSyntaxError, match="existing session"):
+            parse(src)
